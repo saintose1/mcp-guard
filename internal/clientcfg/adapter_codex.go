@@ -2,7 +2,6 @@ package clientcfg
 
 import (
 	"bytes"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -149,8 +148,8 @@ func (tomlCodexAdapter) Wrap(raw []byte, opts WrapOptions) ([]byte, *WrapResult,
 	if guardBin == "" {
 		guardBin = "mcp-guard"
 	}
-	// Always use forward slashes in TOML strings to prevent Windows backslash escape issues.
-	guardBinTOML := filepath.ToSlash(guardBin)
+	// Always use forward slashes in TOML strings across all OSes to prevent Windows backslash escape issues.
+	guardBinTOML := strings.ReplaceAll(guardBin, `\`, "/")
 
 	// Collect edits from bottom to top so line indices never shift during application.
 	type lineEdit struct {
@@ -198,7 +197,7 @@ func (tomlCodexAdapter) Wrap(raw []byte, opts WrapOptions) ([]byte, *WrapResult,
 		// Normalize paths inside wrapped options to forward slashes for clean TOML.
 		tomlOpts := opts
 		if tomlOpts.PolicyPath != "" {
-			tomlOpts.PolicyPath = filepath.ToSlash(tomlOpts.PolicyPath)
+			tomlOpts.PolicyPath = strings.ReplaceAll(tomlOpts.PolicyPath, `\`, "/")
 		}
 		newArgs := buildWrapArgs(name, tomlOpts, origCmd, origArgs)
 
