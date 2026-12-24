@@ -1,0 +1,24 @@
+# Binaries (rooted so cmd/mcp-guard/, cmd/mcp-guard-tray/, examples/evil-mcp-server/ are never ignored)
+/mcp-guard
+/mcp-guard-tray
+/evil-mcp-server
+*.exe
+*~
+bin/
+dist/
+
+# Go build / test artifacts
+*.test
+*.out
+coverage.html
+coverage.txt
+
+# Local runtime state
+.mcp-guard/
+*.log
+
+# IDE / OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

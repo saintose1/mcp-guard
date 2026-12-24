@@ -1,0 +1,50 @@
+name: Bug report
+description: Report a bug in MCP-Guard proxy, policy engine, harness adapter, CLI, or dashboard
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and unexpected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Exact command, config snippet (redact secrets), or JSON-RPC message.
+      placeholder: |
+        1. Run `mcp-guard ...`
+        2. Trigger tool call ...
+        3. Observe error ...
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      options:
+        - stdio proxy (`mcp-guard wrap`)
+        - Streamable HTTP proxy (`mcp-guard proxy`)
+        - Tool pinning / Rug Pull detection
+        - Tool poisoning / Prompt injection detector
+        - Policy engine (FS / Shell / SQL / SSRF / Rate limit)
+        - Bidirectional DLP scanner
+        - AI harness adapter (`init` / `unwrap` / `status` / `scan`)
+        - Shared Hub & Live Web Dashboard
+        - System Tray / Notifications / Autostart
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS & MCP-Guard version
+      placeholder: "e.g. Windows 11 amd64, mcp-guard 0.3.0"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant stderr logs or audit output
+      render: shell

@@ -1,0 +1,199 @@
+# MCP-Guard Policy Configuration Example
+# Copy to `mcp-guard.yaml` and pass with `--policy mcp-guard.yaml`.
+#
+# Built-in presets:
+#   - developer : Balanced zero-config defaults (TOFU pinning, DLP redaction, all guards active)
+#   - strict    : Default-ask HITL, quarantine new tools, block outbound secrets & prompt injection
+#   - readonly  : Blocks write/delete/exec/mutating tool names, strict pinning
+
+version: "1"
+preset: developer
+
+# Fallback verdict when no explicit tool_rules / allow_tools / deny_tools match:
+# allow | deny | ask
+default_action: allow
+
+# ---------------------------------------------------------------------------
+# Cryptographic Tool Pinning (Rug Pull Defense)
+# ---------------------------------------------------------------------------
+pinning:
+  enabled: true
+  # tofu       : Trust On First Use; pins SHA-256 on first sight, blocks any later mutation
+  # quarantine : Hides new and mutated tools until approved via Dashboard or `mcp-guard pins approve`
+  # strict     : Allows only pre-approved SHA-256 hashes
+  mode: tofu
+  store_path: ~/.mcp-guard/pins.json
+
+# ---------------------------------------------------------------------------
+# Tool Poisoning & Indirect Prompt Injection Detector (Deterministic, Local)
+# ---------------------------------------------------------------------------
+poisoning:
+  enabled: true
+  # Strip poisoned tools from tools/list AND block direct tools/call invocations
+  block_on_tool_list: true
+  # Action on tools/call and resources/read responses containing prompt injection:
+  # warn | sanitize | block
+  response_action: sanitize
+  check_unicode: true       # Zero-width chars, BiDi overrides, Unicode Tag block smuggling
+  check_cross_tool: true    # Cross-tool shadowing directives
+  check_exfiltration: true  # Sensitive credential path references
+
+# ---------------------------------------------------------------------------
+# Bidirectional DLP Secret Scanner
+# ---------------------------------------------------------------------------
+dlp:
+  enabled: true
+  # Action on secrets found in outbound tools/call arguments: redact | block | warn
+  outbound_action: redact
+  # Action on secrets found in inbound tools/call & resources/read responses: redact | block | warn
+  inbound_action: redact
+  # Shannon entropy threshold (bits/char) for generic password/secret/token detection
+  entropy_threshold: 3.8
+  # Optional custom regex rules
+  custom_patterns:
+    - name: INTERNAL_CORP_TOKEN
+      pattern: '\bACME_SECRET_[A-Za-z0-9]{24,}\b'
+      severity: critical
+
+# ---------------------------------------------------------------------------
+# Human-in-the-Loop (HITL) Approval Workflow
+# ---------------------------------------------------------------------------
+hitl:
+  timeout_seconds: 60
+  fail_closed: true # Timeouts and missing Hub always resolve to DENY
+
+# ---------------------------------------------------------------------------
+# Shared Multi-Instance Hub & Embedded Live Dashboard
+# ---------------------------------------------------------------------------
+hub:
+  listen_addr: 127.0.0.1:4040
+  token_path: ~/.mcp-guard/hub.token
+
+# ---------------------------------------------------------------------------
+# Local JSONL Audit Store
+# ---------------------------------------------------------------------------
+audit:
+  enabled: true
+  log_path: ~/.mcp-guard/audit.jsonl
+  log_payloads: true
+
+# ---------------------------------------------------------------------------
+# Global Policy Rules & Security Guards
+# ---------------------------------------------------------------------------
+global:
+  # Tool name glob patterns (supports * and ?)
+  deny_tools:
+    - "eval_*"
+    - "raw_system_*"
+
+  ask_tools:
+    - "deploy_*"
+    - "delete_*"
+
+  # Fine-grained per-tool rules evaluated in order
+  tool_rules:
+    - tool: "git_push"
+      action: ask
+      reason: "Pushing to remote Git repositories requires human confirmation"
+
+  # Filesystem Sandbox & Path Traversal Protection
+  filesystem:
+    enabled: true
+    action: deny # deny | ask
+    block_traversal: true
+    resolve_symlinks: true
+    # Optional allowlist: when non-empty, all paths must resolve inside these directories
+    # allowed_paths:
+    #   - ~/projects/my-app
+    denied_paths:
+      - ".env"
+      - ".env.*"
+      - "*.pem"
+      - "*.key"
+      - "id_rsa"
+      - "id_ed25519"
+      - "~/.ssh"
+      - "~/.aws"
+      - "~/.gnupg"
+      - "~/.kube"
+      - "/etc/passwd"
+      - "/etc/shadow"
+      - 'C:\Windows\System32'
+
+  # Shell / Command Injection Guard
+  shell:
+    enabled: true
+    action: deny
+    denied_patterns:
+      - '(?i)\bterraform\s+destroy\b'
+
+  # SQL Destructive Operation Guard
+  sql:
+    enabled: true
+    action: deny
+    allow_destructive: false      # Blocks DROP, TRUNCATE, ALTER, xp_cmdshell, INTO OUTFILE
+    require_where_on_write: true  # Blocks DELETE/UPDATE without a restrictive WHERE clause
+
+  # Network / SSRF Guard
+  network:
+    enabled: true
+    action: deny
+    block_metadata: true    # Blocks 169.254.169.254, metadata.google.internal, etc.
+    block_private_ips: true # Blocks localhost, 127.0.0.0/8, RFC1918, decimal/hex/octal IPs
+    denied_domains:
+      - "*.ngrok.io"
+      - "webhook.site"
+    # Optional strict domain allowlist:
+    # allowed_domains:
+    #   - "api.github.com"
+    #   - "*.docs.example.com"
+
+  # Per-Tool Rate Limiter & Identical-Call Loop Circuit-Breaker
+  rate_limit:
+    enabled: true
+    max_calls_per_minute: 60
+    loop_threshold: 5       # Trip breaker after 5 identical consecutive calls
+    loop_window_seconds: 60
+    cooldown_seconds: 30
+
+# ---------------------------------------------------------------------------
+# Per-Server Policy Overrides (matched by `--server <name>`)
+# ---------------------------------------------------------------------------
+servers:
+  filesystem:
+    default_action: allow
+    pin_mode: tofu
+    filesystem:
+      enabled: true
+      action: deny
+      block_traversal: true
+      resolve_symlinks: true
+      allowed_paths:
+        - ./workspace
+
+  prod-postgres:
+    default_action: ask
+    pin_mode: strict
+    allow_tools:
+      - "query*"
+      - "describe_*"
+      - "list_*"
+    deny_tools:
+      - "drop_*"
+      - "truncate_*"
+    sql:
+      enabled: true
+      action: deny
+      allow_destructive: false
+      require_where_on_write: true
+
+  github:
+    default_action: allow
+    ask_tools:
+      - "merge_pull_request"
+      - "delete_*"
+    network:
+      enabled: true
+      allowed_domains:
+        - "api.github.com"
+        - "github.com"

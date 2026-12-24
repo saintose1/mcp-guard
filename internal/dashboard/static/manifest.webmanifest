@@ -1,0 +1,23 @@
+{
+  "name": "MCP-Guard",
+  "short_name": "MCP-Guard",
+  "description": "Local Zero-Trust Firewall, Policy Engine, DLP & Live Audit Console for MCP",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#141415",
+  "theme_color": "#0f0f10",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/static/seal.webp",
+      "sizes": "240x240",
+      "type": "image/webp"
+    }
+  ]
+}

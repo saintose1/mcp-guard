@@ -1,0 +1,42 @@
+name: AI Harness support request
+description: Request native `init` / `unwrap` / `status` / `scan` support for a new AI coding client or MCP host
+labels: ["enhancement", "harness"]
+body:
+  - type: input
+    id: harness_name
+    attributes:
+      label: AI Harness / MCP Client name
+      placeholder: "e.g. Windsurf, Zed, Cline, Continue"
+    validations:
+      required: true
+  - type: textarea
+    id: config_paths
+    attributes:
+      label: Configuration file paths (Windows / macOS / Linux + project-local)
+      placeholder: |
+        - Windows: %APPDATA%\...\mcp.json
+        - macOS: ~/Library/Application Support/.../mcp.json
+        - Linux: ~/.config/.../mcp.json
+        - Project: ./...
+    validations:
+      required: true
+  - type: dropdown
+    id: format
+    attributes:
+      label: Configuration file format
+      options:
+        - JSON (`mcpServers`)
+        - JSONC (comments / trailing commas)
+        - TOML
+        - YAML
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: example_config
+    attributes:
+      label: Example configuration snippet (redacted)
+      description: Show how local stdio and remote HTTP/SSE MCP servers are defined.
+      render: json
+    validations:
+      required: true

@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Cross-Platform Pure-Go Binaries
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Run vet and unit tests before releasing
+        run: |
+          go vet ./...
+          go test -race ./...
+
+      - name: Build pure-Go binaries for Windows, macOS, and Linux
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+          TARGETS=(
+            "windows/amd64/.exe"
+            "darwin/arm64/"
+            "darwin/amd64/"
+            "linux/amd64/"
+            "linux/arm64/"
+          )
+          for target in "${TARGETS[@]}"; do
+            IFS="/" read -r GOOS GOARCH EXT <<< "${target}"
+            OUT="dist/mcp-guard-${GOOS}-${GOARCH}${EXT}"
+            echo "Building ${OUT} (version ${VERSION}) ..."
+            CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
+              go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o "${OUT}" ./cmd/mcp-guard
+          done
+          echo "Building dist/mcp-guard-tray-windows-amd64.exe (version ${VERSION}) ..."
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
+            go build -trimpath -ldflags="-s -w -H=windowsgui -X main.version=${VERSION}" -o dist/mcp-guard-tray-windows-amd64.exe ./cmd/mcp-guard-tray
+          (cd dist && sha256sum mcp-guard-* > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/mcp-guard-*
+            dist/SHA256SUMS.txt

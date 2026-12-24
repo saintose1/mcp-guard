@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  test-and-build:
+    name: ${{ matrix.os }} (Go ${{ matrix.go }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        go: ["1.23"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+
+      - name: Verify go.mod and dependencies
+        run: go mod verify
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit and E2E tests with race detector
+        run: go test -v -race ./...
+
+      - name: Build pure-Go binaries (CGO_ENABLED=0)
+        shell: bash
+        run: |
+          export CGO_ENABLED=0
+          go build -o mcp-guard-bin ./cmd/mcp-guard
+          go build ./examples/evil-mcp-server
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            go build -ldflags="-H=windowsgui" -o mcp-guard-tray.exe ./cmd/mcp-guard-tray
+          else
+            go build -o mcp-guard-tray ./cmd/mcp-guard-tray
+          fi
