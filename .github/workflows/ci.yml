@@ -38,7 +38,11 @@ jobs:
         shell: bash
         run: |
           export CGO_ENABLED=0
-          go build -o mcp-guard-bin ./cmd/mcp-guard
+          EXT=""
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            EXT=".exe"
+          fi
+          go build -o "mcp-guard-bin${EXT}" ./cmd/mcp-guard
           go build ./examples/evil-mcp-server
           if [ "${RUNNER_OS}" = "Windows" ]; then
             go build -ldflags="-H=windowsgui" -o mcp-guard-tray.exe ./cmd/mcp-guard-tray
@@ -49,12 +53,20 @@ jobs:
       - name: Run reproducible 50-case security & latency benchmark
         shell: bash
         run: |
-          NO_COLOR=1 ./mcp-guard-bin bench --iterations 500
+          EXT=""
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            EXT=".exe"
+          fi
+          NO_COLOR=1 "./mcp-guard-bin${EXT}" bench --iterations 500
 
       - name: Validate SARIF 2.1.0 scan output
         shell: bash
         run: |
-          ./mcp-guard-bin scan --sarif test-report.sarif --fail-on none -- ./mcp-guard-bin evil-server
+          EXT=""
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            EXT=".exe"
+          fi
+          "./mcp-guard-bin${EXT}" scan --sarif test-report.sarif --fail-on none -- "./mcp-guard-bin${EXT}" evil-server
           test -s test-report.sarif
           grep -q '"version": "2.1.0"' test-report.sarif
           grep -q 'sarif-2.1.0.json' test-report.sarif
