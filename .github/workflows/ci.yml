@@ -45,3 +45,30 @@ jobs:
           else
             go build -o mcp-guard-tray ./cmd/mcp-guard-tray
           fi
+
+      - name: Run reproducible 50-case security & latency benchmark
+        shell: bash
+        run: |
+          NO_COLOR=1 ./mcp-guard-bin bench --iterations 500
+
+      - name: Validate SARIF 2.1.0 scan output
+        shell: bash
+        run: |
+          ./mcp-guard-bin scan --sarif test-report.sarif --fail-on none -- ./mcp-guard-bin evil-server
+          test -s test-report.sarif
+          grep -q '"version": "2.1.0"' test-report.sarif
+          grep -q 'sarif-2.1.0.json' test-report.sarif
+          rm -f test-report.sarif
+
+      - name: Check install.sh POSIX syntax
+        if: runner.os != 'Windows'
+        shell: bash
+        run: sh -n install.sh
+
+      - name: Check install.ps1 PowerShell syntax
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tokens = $null; $errs = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path '.\install.ps1').Path, [ref]$tokens, [ref]$errs)
+          if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_.Message }; exit 1 }

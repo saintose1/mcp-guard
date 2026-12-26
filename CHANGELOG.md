@@ -4,6 +4,21 @@ All notable changes to **MCP-Guard** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-26
+
+### Added
+- **Reproducible Security & Latency Benchmark Suite (`internal/bench`, `mcp-guard bench`, `docs/benchmarks.md`)**:
+  - Open 50-case deterministic corpus executed end-to-end against the real `pipeline.Pipeline` (30 attacks across 6 threat categories + 20 benign developer false-positive cases) plus a full request+response latency microbenchmark (`p50`/`p95`/`p99` µs and throughput).
+  - Supports terminal output, `--markdown`, `--json`, and `--iterations N`, returning exit code `1` on any missed attack or false positive for CI regression gating.
+- **SARIF 2.1.0 Export & Configurable CI Thresholds (`internal/scanner/sarif.go`, `mcp-guard scan`)**:
+  - Added `--sarif <path>` (or `-` for stdout) emitting GitHub Code Scanning compatible SARIF 2.1.0 with deduplicated rule descriptors, `security-severity` scores (`9.5` / `7.8` / `5.3` / `2.5`), normalized forward-slash or logical `mcp://` artifact URIs, and deterministic SHA-256 `primaryLocationLineHash` fingerprints.
+  - Added `--fail-on critical|high|medium|low|none` (default `high`, backwards-compatible).
+- **Official Composite GitHub Action (`action.yml`)**:
+  - Supports `config`, `all`, and `stdio` scan modes, exposes `sarif-file`, `critical-count`, `high-count`, and `findings-count` outputs, passes all inputs exclusively through `env:` (no shell interpolation or `eval`), verifies downloaded binaries against `SHA256SUMS.txt` (with local `source` build fallback), and supports opt-in GitHub Code Scanning SARIF upload (`upload-sarif: "true"`).
+- **SHA-256 Verified One-Line Installers & Scoop Manifest (`install.ps1`, `install.sh`, `packaging/scoop/mcp-guard.json`)**:
+  - Added Windows PowerShell 5.1+/7+ installer (`install.ps1`) and POSIX `sh` macOS/Linux installer (`install.sh`) with strict `SHA256SUMS.txt` verification prior to touching the install directory and non-admin PATH integration.
+  - Added Windows Scoop manifest in `packaging/scoop/mcp-guard.json` with `autoupdate`.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added

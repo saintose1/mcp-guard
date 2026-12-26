@@ -119,11 +119,27 @@ AI harnesses routinely launch **5-10 MCP servers simultaneously**. Every `mcp-gu
 
 ### Quick Install
 
-#### Option A: Pre-Built Binaries (Recommended)
+#### Option A: One-Line Installers (Recommended — Automatic SHA-256 Verification)
+
+Every installer downloads `SHA256SUMS.txt` from the GitHub Release and aborts with zero changes on disk if any checksum does not match.
+
+**Windows (PowerShell 5.1+ / 7+, installs `mcp-guard.exe` + `mcp-guard-tray.exe` without admin rights):**
+```powershell
+irm https://raw.githubusercontent.com/saintose1/mcp-guard/main/install.ps1 | iex
+```
+
+**macOS & Linux (POSIX `sh`, auto-detects `darwin`/`linux` and `amd64`/`arm64`):**
+```bash
+curl -fsSL https://raw.githubusercontent.com/saintose1/mcp-guard/main/install.sh | sh
+```
+
+*(Windows users can also inspect or use the Scoop manifest in [`packaging/scoop/mcp-guard.json`](packaging/scoop/mcp-guard.json).)*
+
+#### Option B: Pre-Built Binaries
 
 Download the latest static binaries (`mcp-guard` for Windows / macOS / Linux and `mcp-guard-tray.exe` for Windows silent system tray) from **[GitHub Releases](https://github.com/saintose1/mcp-guard/releases/latest)** and verify with `SHA256SUMS.txt`.
 
-#### Option B: Install with Go (1 Command)
+#### Option C: Install with Go (1 Command)
 
 ```bash
 go install github.com/saintose1/mcp-guard/cmd/mcp-guard@latest
@@ -286,17 +302,83 @@ MCP-Guard can run silently in the background with native OS notifications and a 
 
 ---
 
+## Reproducible Benchmarks
+
+Run `mcp-guard bench` on any machine to verify all **50 deterministic cases** (30 real attacks across 6 threat classes + 20 benign developer calls) directly through the production `pipeline.Pipeline`—zero mocks, zero external APIs:
+
+| Category | Type | Cases | Passed | Result |
+| --- | --- | ---: | ---: | ---: |
+| Tool Poisoning & Unicode | attack | 6 | 6 | 100.0% detected |
+| Supply-Chain Rug Pull | attack | 4 | 4 | 100.0% detected |
+| Filesystem & Path Traversal | attack | 5 | 5 | 100.0% detected |
+| Destructive Shell & SQL | attack | 5 | 5 | 100.0% detected |
+| SSRF & Cloud Metadata | attack | 5 | 5 | 100.0% detected |
+| Bidirectional DLP | attack | 5 | 5 | 100.0% detected |
+| Benign Developer Calls (FP) | benign | 20 | 20 | 0.0% FP |
+| **Total Attacks** | **attack** | **30** | **30** | **100.0% detected** |
+| **Total Benign (FP Test)** | **benign** | **20** | **20** | **0.0% FP** |
+
+| Pipeline Latency (1000 full request+response iterations) | p50 | p95 | p99 | Throughput |
+| --- | ---: | ---: | ---: | ---: |
+| `ProcessClientPacket` + `ProcessServerPacket` (`go1.27.5`, `windows/amd64`) | 1443.0 µs | 2016.4 µs | 2514.7 µs | 763 calls/s |
+
+See [`docs/benchmarks.md`](docs/benchmarks.md) for the full corpus breakdown, methodology, and reproducibility notes (`mcp-guard bench --markdown`).
+
+---
+
+## GitHub Action & SARIF Code Scanning
+
+Gate pull requests against MCP tool poisoning, hardcoded config secrets, unpinned `npx`/`uvx` packages, and overly broad filesystem mounts using the official composite action (`action.yml`) with **SARIF 2.1.0** export:
+
+```yaml
+name: MCP Security Audit
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+  security-events: write # Only needed when upload-sarif is "true"
+
+jobs:
+  mcp-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Audit MCP configuration
+        uses: saintose1/mcp-guard@v0.4.0
+        with:
+          mode: config
+          config: .mcp.json
+          sarif-file: mcp-guard.sarif
+          fail-on: high
+          upload-sarif: "true" # Opt-in GitHub Code Scanning upload
+```
+
+You can also emit SARIF 2.1.0 directly from the CLI:
+
+```bash
+# Audit all installed AI harness configs and export SARIF 2.1.0
+mcp-guard scan --all --sarif results.sarif --fail-on high
+
+# Dynamic stdio tool-poisoning scan with SARIF output to stdout
+mcp-guard scan --sarif - --fail-on critical -- npx -y @modelcontextprotocol/server-filesystem ./src
+```
+
+---
+
 ## CLI Command Reference
 
 | Command | Description |
 | --- | --- |
 | `mcp-guard status [--json]` | Discover all 6 AI harnesses, count total/protected/bare/remote servers, probe local Hub `127.0.0.1:4040`, and report pin & Rug Pull status |
+| `mcp-guard bench [--json] [--markdown] [--iterations N]` | Run the reproducible 50-case security accuracy & full-pipeline latency benchmark (exits `1` on any missed attack or false positive) |
 | `mcp-guard dashboard [--listen 127.0.0.1:4040] [--no-open]` | Open `http://127.0.0.1:4040` in the system browser (starts the local Hub automatically if it is not running yet) |
 | `mcp-guard tray [--listen 127.0.0.1:4040] [--open]` | Run the local Hub (or attach as observer) with the pure-Go System Tray shield icon and native OS threat notifications |
 | `mcp-guard autostart enable \| disable \| status` | Enable, disable, or inspect login autostart without admin privileges (`HKCU\...\Run`, `LaunchAgents`, or XDG `.desktop`) |
-| `mcp-guard scan --all [--json]` | Audit all discovered AI harness configs (Codex TOML, OpenCode JSONC, Antigravity, Claude Code/Desktop, Cursor) in a single run |
-| `mcp-guard scan --config <path> [--json]` | Statically audit any harness config file (auto-detects JSON, JSONC, and TOML; checks unwrapped servers, unpinned packages, root mounts, hardcoded secrets, and insecure HTTP remotes) |
-| `mcp-guard scan -- <cmd> [args...]` | Dynamically spawn a stdio MCP server (`initialize` + `tools/list`) to audit Tool Poisoning, Unicode smuggling, and unconstrained schemas. Exits non-zero on Critical/High findings for CI/CD |
+| `mcp-guard scan --all [--json] [--sarif <path>] [--fail-on <lvl>]` | Audit all discovered AI harness configs (Codex TOML, OpenCode JSONC, Antigravity, Claude Code/Desktop, Cursor) with optional SARIF 2.1.0 output |
+| `mcp-guard scan --config <path> [--json] [--sarif <path>] [--fail-on <lvl>]` | Statically audit any harness config file (auto-detects JSON, JSONC, and TOML; checks unwrapped servers, unpinned packages, root mounts, hardcoded secrets, and insecure HTTP remotes) |
+| `mcp-guard scan [--sarif <path>] [--fail-on <lvl>] -- <cmd> [args...]` | Dynamically spawn a stdio MCP server (`initialize` + `tools/list`) to audit Tool Poisoning, Unicode smuggling, and unconstrained schemas. Configurable `--fail-on critical\|high\|medium\|low\|none` (default `high`) |
 | `mcp-guard init --client <id> [--project] [--dry-run]` | Discover configs for `auto\|antigravity\|codex\|opencode\|claude-code\|claude\|cursor`, show diff, save timestamped backup, and wrap stdio servers |
 | `mcp-guard unwrap --client <id> [--project] [--dry-run]` | Restore original harness configs from timestamped backups (or unwrap in-place if no backup exists) |
 | `mcp-guard wrap [flags] -- <cmd> [args...]` | Wrap a local `stdio` MCP server with full Zero-Trust inspection (strict `stdout` JSON-RPC purity; diagnostics strictly to `stderr`) |
@@ -310,10 +392,13 @@ MCP-Guard can run silently in the background with native OS notifications and a 
 
 ```bash
 # Audit every installed AI harness config on a developer workstation
-mcp-guard scan --all
+mcp-guard scan --all --sarif results.sarif --fail-on high
 
 # Dynamic tool poisoning gate in CI (exits 1 if Critical or High issues found)
-mcp-guard scan -- ./mcp-guard evil-server
+mcp-guard scan --fail-on high -- ./mcp-guard evil-server
+
+# Deterministic 50-case regression benchmark gate
+mcp-guard bench
 ```
 
 ---

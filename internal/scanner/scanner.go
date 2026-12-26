@@ -29,6 +29,7 @@ type Finding struct {
 	RuleID      string `json:"rule_id"`
 	Category    string `json:"category"`
 	Severity    string `json:"severity"` // critical | high | medium | low | info
+	ConfigPath  string `json:"config_path,omitempty"`
 	Location    string `json:"location,omitempty"`
 	Evidence    string `json:"evidence,omitempty"`
 	Description string `json:"description"`
@@ -56,6 +57,38 @@ type Report struct {
 // HasBlockingFindings reports whether any critical or high severity issues were found.
 func (r *Report) HasBlockingFindings() bool {
 	return r.Critical > 0 || r.High > 0
+}
+
+// ValidateFailOn checks whether level is a supported --fail-on threshold.
+func ValidateFailOn(level string) error {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "", "critical", "high", "medium", "low", "none":
+		return nil
+	default:
+		return fmt.Errorf("invalid --fail-on level %q (expected critical, high, medium, low, or none)", level)
+	}
+}
+
+// ShouldFail reports whether the report meets or exceeds the given severity threshold.
+// Supported thresholds: critical, high (default), medium, low, none.
+func (r *Report) ShouldFail(failOn string) (bool, error) {
+	if err := ValidateFailOn(failOn); err != nil {
+		return false, err
+	}
+	switch strings.ToLower(strings.TrimSpace(failOn)) {
+	case "none":
+		return false, nil
+	case "critical":
+		return r.Critical > 0, nil
+	case "", "high":
+		return r.Critical > 0 || r.High > 0, nil
+	case "medium":
+		return r.Critical > 0 || r.High > 0 || r.Medium > 0, nil
+	case "low":
+		return r.Critical > 0 || r.High > 0 || r.Medium > 0 || r.Low > 0, nil
+	default:
+		return false, fmt.Errorf("invalid --fail-on level %q", failOn)
+	}
 }
 
 func (r *Report) addFinding(f Finding) {
@@ -394,12 +427,13 @@ func auditHarnessServers(report *Report, harnessID, configPath string, format cl
 					RuleID:      "CONFIG_INSECURE_REMOTE_HTTP",
 					Category:    "network",
 					Severity:    "high",
+					ConfigPath:  configPath,
 					Location:    fmt.Sprintf("%s.%s.url (%s)", locPrefix, srv.Name, configPath),
 					Evidence:    srv.URL,
 					Description: "Remote MCP server uses unencrypted HTTP over a non-loopback host; switch to HTTPS or tunnel via mcp-guard proxy",
 				})
 			}
-			auditServerEnvSecrets(report, dlpScanner, displayServer, srv.Name, locPrefix, envKey, srv.Env)
+			auditServerEnvSecrets(report, dlpScanner, displayServer, srv.Name, configPath, locPrefix, envKey, srv.Env)
 			continue
 		}
 
@@ -410,6 +444,7 @@ func auditHarnessServers(report *Report, harnessID, configPath string, format cl
 				RuleID:      "CONFIG_UNWRAPPED_SERVER",
 				Category:    "config",
 				Severity:    "medium",
+				ConfigPath:  configPath,
 				Location:    fmt.Sprintf("%s.%s.command", locPrefix, srv.Name),
 				Evidence:    srv.Command,
 				Description: "MCP server is not protected by mcp-guard wrap; run `mcp-guard init` to protect it",
@@ -429,6 +464,7 @@ func auditHarnessServers(report *Report, harnessID, configPath string, format cl
 						RuleID:      "CONFIG_UNPINNED_PACKAGE",
 						Category:    "supply_chain",
 						Severity:    "high",
+						ConfigPath:  configPath,
 						Location:    fmt.Sprintf("%s.%s.args", locPrefix, srv.Name),
 						Evidence:    a,
 						Description: "Unpinned package version executed dynamically (supply-chain Rug Pull risk); pin an exact version",
@@ -447,6 +483,7 @@ func auditHarnessServers(report *Report, harnessID, configPath string, format cl
 					RuleID:      "CONFIG_ROOT_FILESYSTEM_ACCESS",
 					Category:    "filesystem",
 					Severity:    "critical",
+					ConfigPath:  configPath,
 					Location:    fmt.Sprintf("%s.%s.args", locPrefix, srv.Name),
 					Evidence:    trimmed,
 					Description: "Server granted root or full home directory filesystem access",
@@ -455,14 +492,14 @@ func auditHarnessServers(report *Report, harnessID, configPath string, format cl
 		}
 
 		// 5. Scan env / environment values for hardcoded secrets.
-		auditServerEnvSecrets(report, dlpScanner, displayServer, srv.Name, locPrefix, envKey, srv.Env)
+		auditServerEnvSecrets(report, dlpScanner, displayServer, srv.Name, configPath, locPrefix, envKey, srv.Env)
 	}
 }
 
 func auditServerEnvSecrets(
 	report *Report,
 	dlpScanner *dlp.Scanner,
-	displayServer, serverName, locPrefix, envKey string,
+	displayServer, serverName, configPath, locPrefix, envKey string,
 	envMap map[string]string,
 ) {
 	if dlpScanner == nil || len(envMap) == 0 {
@@ -482,6 +519,7 @@ func auditServerEnvSecrets(
 				RuleID:      "CONFIG_HARDCODED_SECRET",
 				Category:    "dlp",
 				Severity:    "high",
+				ConfigPath:  configPath,
 				Location:    fmt.Sprintf("%s.%s.%s.%s", locPrefix, serverName, envKey, k),
 				Evidence:    df.Type + " (" + df.Masked + ")",
 				Description: "Hardcoded secret detected in MCP harness configuration file",

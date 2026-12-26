@@ -4,6 +4,7 @@
 
 | Version | Supported |
 | ------- | --------- |
+| 0.4.x   | Yes       |
 | 0.3.x   | Yes       |
 | < 0.3   | No        |
 
@@ -17,6 +18,7 @@ Key security invariants:
 - **Stdout Purity (`stdio` transport)**: Proxy diagnostics and security alerts are never written to `stdout`; only valid single-line JSON-RPC 2.0 messages are emitted.
 - **Local-Only Hub Binding**: The shared Hub and embedded Web Dashboard bind to `127.0.0.1` by default and enforce local bearer token authentication (`X-MCP-Guard-Token`) plus `Host`/`Origin` checks to mitigate CSRF and DNS rebinding attacks.
 - **Allowlist-Only Scanner API**: `POST /api/scan` rejects unknown JSON fields and never executes arbitrary shell commands—only local harness configs or the built-in `evil-server` may be audited.
+- **Verified Distribution & Safe CI Action**: One-line installers (`install.ps1`, `install.sh`) and the official composite GitHub Action (`action.yml`) verify release binaries against `SHA256SUMS.txt` before installation/execution, pass action inputs strictly via `env:` without `eval`, and keep SARIF upload opt-in.
 - **Zero External Runtime Dependencies**: All detection rules, cryptographic pinning, DLP scanners, and dashboard assets execute locally with no outbound telemetry or external LLM API calls.
 
 ## Reporting a Vulnerability

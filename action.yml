@@ -1,0 +1,266 @@
+name: "MCP-Guard Security Scan"
+description: "Deterministic security audit for MCP configs and servers (Tool Poisoning, Unicode smuggling, unpinned packages, secrets) with SARIF 2.1.0 output"
+author: "saintose1"
+
+branding:
+  icon: "shield"
+  color: "gray-dark"
+
+inputs:
+  mode:
+    description: "Scan mode: config | all | stdio"
+    required: false
+    default: "config"
+  config:
+    description: "Path to MCP harness configuration file (.mcp.json, .cursor/mcp.json, .codex/config.toml, opencode.json, etc.)"
+    required: false
+    default: ""
+  command:
+    description: "Stdio MCP server command to dynamically audit when mode is stdio"
+    required: false
+    default: ""
+  sarif-file:
+    description: "Output path for SARIF 2.1.0 report"
+    required: false
+    default: "mcp-guard.sarif"
+  fail-on:
+    description: "Minimum severity to fail the workflow: critical | high | medium | low | none"
+    required: false
+    default: "high"
+  upload-sarif:
+    description: "Upload SARIF report to GitHub Code Scanning (opt-in; requires security-events: write)"
+    required: false
+    default: "false"
+  version:
+    description: "MCP-Guard release tag (e.g. v0.4.0) or 'source' to build locally from action source"
+    required: false
+    default: "v0.4.0"
+
+outputs:
+  sarif-file:
+    description: "Path to the generated SARIF 2.1.0 report file"
+    value: ${{ steps.scan.outputs.sarif-file }}
+  critical-count:
+    description: "Number of critical severity findings"
+    value: ${{ steps.scan.outputs.critical-count }}
+  high-count:
+    description: "Number of high severity findings"
+    value: ${{ steps.scan.outputs.high-count }}
+  findings-count:
+    description: "Total number of findings across all severities"
+    value: ${{ steps.scan.outputs.findings-count }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install or build MCP-Guard binary
+      id: install
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+
+        case "${RUNNER_OS:-Linux}" in
+          Linux)   OS="linux"; EXT="" ;;
+          macOS)   OS="darwin"; EXT="" ;;
+          Windows) OS="windows"; EXT=".exe" ;;
+          *) echo "::error::Unsupported RUNNER_OS: ${RUNNER_OS:-unknown}" >&2; exit 1 ;;
+        esac
+
+        case "${RUNNER_ARCH:-X64}" in
+          X64)   ARCH="amd64" ;;
+          ARM64) ARCH="arm64" ;;
+          *) echo "::error::Unsupported RUNNER_ARCH: ${RUNNER_ARCH:-unknown}" >&2; exit 1 ;;
+        esac
+
+        if [ "$OS" = "windows" ]; then
+          ARCH="amd64"
+        fi
+
+        INSTALL_DIR="${RUNNER_TEMP}/mcp-guard-bin"
+        mkdir -p "$INSTALL_DIR"
+        BIN_PATH="${INSTALL_DIR}/mcp-guard${EXT}"
+        ASSET_NAME="mcp-guard-${OS}-${ARCH}${EXT}"
+
+        build_from_source() {
+          echo "Building mcp-guard from action source (${GITHUB_ACTION_PATH}) ..."
+          if ! command -v go >/dev/null 2>&1; then
+            echo "::error::Go toolchain not found on runner to build mcp-guard from source." >&2
+            exit 1
+          fi
+          (
+            cd "$GITHUB_ACTION_PATH"
+            CGO_ENABLED=0 go build -trimpath -o "$BIN_PATH" ./cmd/mcp-guard
+          )
+          chmod +x "$BIN_PATH" || true
+        }
+
+        verify_sha256() {
+          local file="$1"
+          local sums_file="$2"
+          local asset="$3"
+          local expected actual
+
+          expected="$(awk -v name="$asset" '
+            {
+              f = $2
+              sub(/^\*/, "", f)
+              if (f == name) {
+                print tolower($1)
+                exit
+              }
+            }
+          ' "$sums_file")"
+
+          if [ -z "$expected" ]; then
+            echo "::error::SHA256SUMS.txt does not contain an entry for ${asset}" >&2
+            return 1
+          fi
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "$file" | awk '{print tolower($1)}')"
+          elif command -v shasum >/dev/null 2>&1; then
+            actual="$(shasum -a 256 "$file" | awk '{print tolower($1)}')"
+          else
+            echo "::error::Neither sha256sum nor shasum is available to verify binary integrity." >&2
+            return 1
+          fi
+
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::SHA-256 verification FAILED for ${asset}: expected ${expected}, got ${actual}" >&2
+            return 1
+          fi
+          echo "SHA-256 verified for ${asset}: ${actual}"
+        }
+
+        if [ "$INPUT_VERSION" = "source" ]; then
+          build_from_source
+        else
+          if ! printf '%s' "$INPUT_VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$'; then
+            echo "::error::Invalid version input '${INPUT_VERSION}'. Expected a tag like v0.4.0 or 'source'." >&2
+            exit 1
+          fi
+
+          BASE_URL="https://github.com/saintose1/mcp-guard/releases/download/${INPUT_VERSION}"
+          DL_DIR="${RUNNER_TEMP}/mcp-guard-dl"
+          rm -rf "$DL_DIR"
+          mkdir -p "$DL_DIR"
+
+          if curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${DL_DIR}/SHA256SUMS.txt" && \
+             curl -fsSL "${BASE_URL}/${ASSET_NAME}" -o "${DL_DIR}/${ASSET_NAME}"; then
+            verify_sha256 "${DL_DIR}/${ASSET_NAME}" "${DL_DIR}/SHA256SUMS.txt" "${ASSET_NAME}"
+            mv "${DL_DIR}/${ASSET_NAME}" "$BIN_PATH"
+            chmod +x "$BIN_PATH" || true
+            rm -rf "$DL_DIR"
+          else
+            rm -rf "$DL_DIR"
+            echo "::warning::Release binary ${INPUT_VERSION}/${ASSET_NAME} unavailable; falling back to local source build."
+            build_from_source
+          fi
+        fi
+
+        echo "bin-path=${BIN_PATH}" >> "$GITHUB_OUTPUT"
+
+    - name: Run MCP-Guard security scan
+      id: scan
+      shell: bash
+      env:
+        MCP_GUARD_BIN: ${{ steps.install.outputs.bin-path }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        set -euo pipefail
+
+        case "$INPUT_MODE" in
+          config|all|stdio) ;;
+          *) echo "::error::Invalid mode '${INPUT_MODE}'. Expected config, all, or stdio." >&2; exit 1 ;;
+        esac
+
+        case "$INPUT_FAIL_ON" in
+          critical|high|medium|low|none) ;;
+          *) echo "::error::Invalid fail-on '${INPUT_FAIL_ON}'. Expected critical, high, medium, low, or none." >&2; exit 1 ;;
+        esac
+
+        SARIF_OUT="$INPUT_SARIF_FILE"
+        if [ -z "$SARIF_OUT" ]; then
+          SARIF_OUT="mcp-guard.sarif"
+        fi
+
+        JSON_OUT="${RUNNER_TEMP}/mcp-guard-scan.json"
+        ARGS=(scan --json --sarif "$SARIF_OUT" --fail-on "$INPUT_FAIL_ON")
+
+        if [ "$INPUT_MODE" = "all" ]; then
+          ARGS+=(--all)
+        elif [ "$INPUT_MODE" = "config" ]; then
+          if [ -z "$INPUT_CONFIG" ]; then
+            echo "::error::Input 'config' is required when mode is 'config'." >&2
+            exit 1
+          fi
+          ARGS+=(--config "$INPUT_CONFIG")
+        elif [ "$INPUT_MODE" = "stdio" ]; then
+          if [ -z "$INPUT_COMMAND" ]; then
+            echo "::error::Input 'command' is required when mode is 'stdio'." >&2
+            exit 1
+          fi
+          CMD_ARGS=()
+          if command -v python3 >/dev/null 2>&1; then
+            while IFS= read -r -d '' token; do
+              CMD_ARGS+=("$token")
+            done < <(python3 -c 'import os, shlex, sys
+for part in shlex.split(os.environ["INPUT_COMMAND"]):
+    sys.stdout.buffer.write(part.encode("utf-8") + b"\0")
+')
+          else
+            read -r -a CMD_ARGS <<< "$INPUT_COMMAND"
+          fi
+          if [ "${#CMD_ARGS[@]}" -eq 0 ]; then
+            echo "::error::Parsed stdio command is empty." >&2
+            exit 1
+          fi
+          ARGS+=(-- "${CMD_ARGS[@]}")
+        fi
+
+        SCAN_EXIT=0
+        "$MCP_GUARD_BIN" "${ARGS[@]}" > "$JSON_OUT" || SCAN_EXIT=$?
+
+        CRITICAL_COUNT="0"
+        HIGH_COUNT="0"
+        FINDINGS_COUNT="0"
+
+        if [ -s "$JSON_OUT" ]; then
+          if command -v jq >/dev/null 2>&1; then
+            CRITICAL_COUNT="$(jq -r '.critical // 0' "$JSON_OUT")"
+            HIGH_COUNT="$(jq -r '.high // 0' "$JSON_OUT")"
+            FINDINGS_COUNT="$(jq -r '(.findings // []) | length' "$JSON_OUT")"
+          elif command -v python3 >/dev/null 2>&1; then
+            read -r CRITICAL_COUNT HIGH_COUNT FINDINGS_COUNT < <(python3 -c 'import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    d = json.load(fh)
+print(d.get("critical", 0), d.get("high", 0), len(d.get("findings") or []))
+' "$JSON_OUT")
+          fi
+        fi
+
+        {
+          echo "sarif-file=${SARIF_OUT}"
+          echo "critical-count=${CRITICAL_COUNT}"
+          echo "high-count=${HIGH_COUNT}"
+          echo "findings-count=${FINDINGS_COUNT}"
+        } >> "$GITHUB_OUTPUT"
+
+        echo "MCP-Guard scan complete: findings=${FINDINGS_COUNT} (critical=${CRITICAL_COUNT}, high=${HIGH_COUNT}), sarif=${SARIF_OUT}, fail-on=${INPUT_FAIL_ON}"
+
+        if [ "$SCAN_EXIT" -ne 0 ]; then
+          echo "::error::MCP-Guard scan failed threshold '${INPUT_FAIL_ON}' (critical=${CRITICAL_COUNT}, high=${HIGH_COUNT}, total=${FINDINGS_COUNT})." >&2
+          exit "$SCAN_EXIT"
+        fi
+
+    - name: Upload SARIF report to GitHub Code Scanning
+      if: always() && inputs.upload-sarif == 'true'
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ inputs.sarif-file }}

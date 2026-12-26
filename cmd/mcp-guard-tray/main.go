@@ -10,7 +10,7 @@ import (
 	"github.com/saintose1/mcp-guard/internal/tray"
 )
 
-var version = "0.3.0"
+var version = "0.4.0"
 
 // mcp-guard-tray is the lightweight GUI-subsystem launcher (`-ldflags="-H=windowsgui"`)
 // designed for double-clicking or OS autostart without opening a console window.

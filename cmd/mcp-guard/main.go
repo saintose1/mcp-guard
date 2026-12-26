@@ -17,6 +17,7 @@ import (
 
 	"github.com/saintose1/mcp-guard/internal/audit"
 	"github.com/saintose1/mcp-guard/internal/autostart"
+	"github.com/saintose1/mcp-guard/internal/bench"
 	"github.com/saintose1/mcp-guard/internal/clientcfg"
 	"github.com/saintose1/mcp-guard/internal/config"
 	"github.com/saintose1/mcp-guard/internal/demo"
@@ -28,7 +29,7 @@ import (
 	"github.com/saintose1/mcp-guard/internal/tray"
 )
 
-var version = "0.3.0"
+var version = "0.4.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -70,6 +71,8 @@ func main() {
 		err = cmdAudit(args)
 	case "demo":
 		err = cmdDemo(ctx, args)
+	case "bench":
+		err = cmdBench(ctx, args)
 	case "evil-server":
 		err = demo.RunEvilServer(os.Stdin, os.Stdout)
 	case "version", "-v", "--version":
@@ -116,7 +119,8 @@ Commands:
   tray         Run Hub + System Tray shield icon + native OS threat notifications
   autostart    Configure OS login autostart without admin rights (enable | disable | status)
   status       Show protection coverage across all 6 AI harnesses, Hub status, and pins
-  scan         Audit MCP servers or harness configs (--all, --config, or stdio server)
+  scan         Audit MCP servers or harness configs (--all, --config, --sarif, --fail-on)
+  bench        Run the reproducible 50-case security accuracy & pipeline latency benchmark
   init         Discover AI harness configs, create backups, and wrap MCP servers
   unwrap       Restore original AI harness configs from backup or in-place
   pins         Manage cryptographic SHA-256 tool pins (list | approve | revoke | reset)
@@ -136,7 +140,8 @@ Examples:
   mcp-guard init --client auto --dry-run
   mcp-guard init --client codex
   mcp-guard init --client opencode --project
-  mcp-guard scan --all
+  mcp-guard scan --all --sarif mcp-guard.sarif --fail-on high
+  mcp-guard bench --markdown
   mcp-guard wrap --server filesystem --preset developer -- npx -y @modelcontextprotocol/server-filesystem ./src
   mcp-guard proxy --upstream https://mcp.example.com/mcp --listen 127.0.0.1:8080
 `)
@@ -673,8 +678,13 @@ func cmdScan(ctx context.Context, args []string) error {
 	configPath := fs.String("config", "", "Path to any AI harness config file (auto-detects JSON/JSONC/TOML)")
 	serverName := fs.String("server", "", "Logical server name for dynamic stdio scan")
 	asJSON := fs.Bool("json", false, "Output audit report as JSON")
+	sarifPath := fs.String("sarif", "", "Write SARIF 2.1.0 report to file path (or '-' for stdout)")
+	failOn := fs.String("fail-on", "high", "Exit non-zero threshold: critical | high | medium | low | none")
 
 	if err := fs.Parse(flagArgs); err != nil {
+		return err
+	}
+	if err := scanner.ValidateFailOn(*failOn); err != nil {
 		return err
 	}
 	if len(targetArgs) == 0 {
@@ -682,7 +692,7 @@ func cmdScan(ctx context.Context, args []string) error {
 	}
 
 	if !*scanAll && *configPath == "" && len(targetArgs) == 0 {
-		return errors.New("usage: mcp-guard scan [--all] [--config <path>] [-- <command> [args...]]")
+		return errors.New("usage: mcp-guard scan [--all] [--config <path>] [--sarif <path>] [--fail-on <level>] [-- <command> [args...]]")
 	}
 
 	var report *scanner.Report
@@ -699,15 +709,83 @@ func cmdScan(ctx context.Context, args []string) error {
 		return err
 	}
 
-	if *asJSON {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(report)
+	if *sarifPath == "-" {
+		if err := scanner.ExportSARIF(os.Stdout, report, version); err != nil {
+			return fmt.Errorf("write SARIF to stdout: %w", err)
+		}
 	} else {
-		scanner.PrintReport(os.Stdout, report, useColor())
+		if *sarifPath != "" {
+			if dir := filepath.Dir(*sarifPath); dir != "" && dir != "." {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					return fmt.Errorf("create SARIF output directory: %w", err)
+				}
+			}
+			f, err := os.Create(*sarifPath)
+			if err != nil {
+				return fmt.Errorf("create SARIF file %q: %w", *sarifPath, err)
+			}
+			encErr := scanner.ExportSARIF(f, report, version)
+			closeErr := f.Close()
+			if encErr != nil {
+				return fmt.Errorf("write SARIF file %q: %w", *sarifPath, encErr)
+			}
+			if closeErr != nil {
+				return fmt.Errorf("close SARIF file %q: %w", *sarifPath, closeErr)
+			}
+		}
+
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(report)
+		} else {
+			scanner.PrintReport(os.Stdout, report, useColor())
+		}
 	}
 
-	if report.HasBlockingFindings() {
+	shouldFail, err := report.ShouldFail(*failOn)
+	if err != nil {
+		return err
+	}
+	if shouldFail {
+		return &exitCodeError{code: 1}
+	}
+	return nil
+}
+
+func cmdBench(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("bench", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	asJSON := fs.Bool("json", false, "Output structured benchmark results as JSON")
+	asMarkdown := fs.Bool("markdown", false, "Output Markdown tables suitable for docs/benchmarks.md or README.md")
+	iterations := fs.Int("iterations", 1000, "Number of full pipeline request+response iterations for latency measurement")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	rep, err := bench.Run(ctx, bench.Options{
+		Iterations: *iterations,
+		Version:    version,
+	})
+	if err != nil {
+		return err
+	}
+
+	switch {
+	case *asJSON:
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(rep); err != nil {
+			return err
+		}
+	case *asMarkdown:
+		bench.PrintMarkdown(os.Stdout, rep)
+	default:
+		bench.PrintText(os.Stdout, rep, useColor())
+	}
+
+	if !rep.Passed() {
 		return &exitCodeError{code: 1}
 	}
 	return nil

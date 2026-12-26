@@ -1,0 +1,44 @@
+{
+    "version": "0.4.0",
+    "description": "Local Zero-Trust firewall, SHA-256 tool pinning, bidirectional DLP scanner & live audit console for MCP servers",
+    "homepage": "https://github.com/saintose1/mcp-guard",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": [
+                "https://github.com/saintose1/mcp-guard/releases/download/v0.4.0/mcp-guard-windows-amd64.exe#/mcp-guard.exe",
+                "https://github.com/saintose1/mcp-guard/releases/download/v0.4.0/mcp-guard-tray-windows-amd64.exe#/mcp-guard-tray.exe"
+            ]
+        }
+    },
+    "bin": [
+        "mcp-guard.exe",
+        "mcp-guard-tray.exe"
+    ],
+    "shortcuts": [
+        [
+            "mcp-guard-tray.exe",
+            "MCP-Guard System Tray"
+        ]
+    ],
+    "checkver": {
+        "github": "https://github.com/saintose1/mcp-guard"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": [
+                    "https://github.com/saintose1/mcp-guard/releases/download/v$version/mcp-guard-windows-amd64.exe#/mcp-guard.exe",
+                    "https://github.com/saintose1/mcp-guard/releases/download/v$version/mcp-guard-tray-windows-amd64.exe#/mcp-guard-tray.exe"
+                ]
+            }
+        },
+        "hash": {
+            "url": "$baseurl/SHA256SUMS.txt"
+        }
+    },
+    "notes": [
+        "Run 'mcp-guard demo --dashboard' to see 5 live MCP attacks blocked in real time.",
+        "Launch 'mcp-guard-tray.exe' for silent background monitoring and native Windows alerts."
+    ]
+}
