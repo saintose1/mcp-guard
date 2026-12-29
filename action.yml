@@ -277,12 +277,12 @@ runs:
               while IFS= read -r -d '' token; do
                 CMD_ARGS+=("$token")
               done < <(python3 -c 'import json, os, sys
-arr = json.loads(os.environ["INPUT_COMMAND_ARGS_JSON"])
-if not isinstance(arr, list) or not arr or not all(isinstance(x, str) for x in arr):
-    sys.exit("command-args-json must be a non-empty JSON array of strings")
-for part in arr:
-    sys.stdout.buffer.write(part.encode("utf-8") + b"\0")
-')
+        arr = json.loads(os.environ["INPUT_COMMAND_ARGS_JSON"])
+        if not isinstance(arr, list) or not arr or not all(isinstance(x, str) for x in arr):
+            sys.exit("command-args-json must be a non-empty JSON array of strings")
+        for part in arr:
+            sys.stdout.buffer.write(part.encode("utf-8") + b"\0")
+        ')
             else
               emit_outputs "" "false" "0" "0" "0" "0" "0"
               echo "::error::jq or python3 is required to parse 'command-args-json'." >&2
@@ -298,9 +298,9 @@ for part in arr:
               while IFS= read -r -d '' token; do
                 CMD_ARGS+=("$token")
               done < <(python3 -c 'import os, shlex, sys
-for part in shlex.split(os.environ["INPUT_COMMAND"]):
-    sys.stdout.buffer.write(part.encode("utf-8") + b"\0")
-')
+        for part in shlex.split(os.environ["INPUT_COMMAND"]):
+            sys.stdout.buffer.write(part.encode("utf-8") + b"\0")
+        ')
             else
               emit_outputs "" "false" "0" "0" "0" "0" "0"
               echo "::error::python3 is required to parse 'command' safely; pass 'command-args-json' or install python3." >&2
@@ -338,13 +338,13 @@ for part in shlex.split(os.environ["INPUT_COMMAND"]):
             fi
           elif command -v python3 >/dev/null 2>&1; then
             if read -r CRITICAL_COUNT HIGH_COUNT MEDIUM_COUNT LOW_COUNT FINDINGS_COUNT < <(python3 -c 'import json, sys
-with open(sys.argv[1], "r", encoding="utf-8") as fh:
-    d = json.load(fh)
-with open(sys.argv[2], "r", encoding="utf-8") as sfh:
-    s = json.load(sfh)
-assert s.get("version") == "2.1.0" and isinstance(s.get("runs"), list) and len(s["runs"]) > 0
-print(d.get("critical", 0), d.get("high", 0), d.get("medium", 0), d.get("low", 0), len(d.get("findings") or []))
-' "$JSON_OUT" "$TMP_SARIF"); then
+        with open(sys.argv[1], "r", encoding="utf-8") as fh:
+            d = json.load(fh)
+        with open(sys.argv[2], "r", encoding="utf-8") as sfh:
+            s = json.load(sfh)
+        assert s.get("version") == "2.1.0" and isinstance(s.get("runs"), list) and len(s["runs"]) > 0
+        print(d.get("critical", 0), d.get("high", 0), d.get("medium", 0), d.get("low", 0), len(d.get("findings") or []))
+        ' "$JSON_OUT" "$TMP_SARIF"); then
               REPORT_READY="true"
             fi
           else

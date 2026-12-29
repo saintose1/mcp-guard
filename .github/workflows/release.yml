@@ -84,34 +84,34 @@ jobs:
       - name: Verify Scoop manifest matches release artifacts
         shell: bash
         run: |
-          python3 -c 'import json, os, re
-version = os.environ["GITHUB_REF_NAME"].lstrip("v")
-sums = {}
-with open("dist/SHA256SUMS.txt", "r", encoding="utf-8") as fh:
-    for line in fh:
-        h, name = line.strip().split(None, 1)
-        sums[name.lstrip("*")] = h.lower()
-with open("packaging/scoop/mcp-guard.json", "r", encoding="utf-8") as fh:
-    manifest = json.load(fh)
-urls = manifest["architecture"]["64bit"]["url"]
-hashes = manifest["architecture"]["64bit"]["hash"]
-assert len(urls) == 2 and len(hashes) == 2, "Scoop manifest must have 2 URLs and 2 hashes"
-# Generate an updated release manifest artifact with exact hashes in URL order.
-manifest["version"] = version
-manifest["architecture"]["64bit"]["url"] = [
-    f"https://github.com/saintose1/mcp-guard/releases/download/v{version}/mcp-guard-windows-amd64.exe#/mcp-guard.exe",
-    f"https://github.com/saintose1/mcp-guard/releases/download/v{version}/mcp-guard-tray-windows-amd64.exe#/mcp-guard-tray.exe",
-]
-manifest["architecture"]["64bit"]["hash"] = [
-    sums["mcp-guard-windows-amd64.exe"],
-    sums["mcp-guard-tray-windows-amd64.exe"],
-]
-for h in manifest["architecture"]["64bit"]["hash"]:
-    assert re.fullmatch(r"[0-9a-f]{64}", h)
-with open("dist/mcp-guard.scoop.json", "w", encoding="utf-8") as out:
-    json.dump(manifest, out, indent=4)
-    out.write("\n")
-'
+          python3 - <<'PYEOF'
+          import json, os, re
+          version = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          sums = {}
+          with open("dist/SHA256SUMS.txt", "r", encoding="utf-8") as fh:
+              for line in fh:
+                  h, name = line.strip().split(None, 1)
+                  sums[name.lstrip("*")] = h.lower()
+          with open("packaging/scoop/mcp-guard.json", "r", encoding="utf-8") as fh:
+              manifest = json.load(fh)
+          urls = manifest["architecture"]["64bit"]["url"]
+          hashes = manifest["architecture"]["64bit"]["hash"]
+          assert len(urls) == 2 and len(hashes) == 2, "Scoop manifest must have 2 URLs and 2 hashes"
+          manifest["version"] = version
+          manifest["architecture"]["64bit"]["url"] = [
+              f"https://github.com/saintose1/mcp-guard/releases/download/v{version}/mcp-guard-windows-amd64.exe#/mcp-guard.exe",
+              f"https://github.com/saintose1/mcp-guard/releases/download/v{version}/mcp-guard-tray-windows-amd64.exe#/mcp-guard-tray.exe",
+          ]
+          manifest["architecture"]["64bit"]["hash"] = [
+              sums["mcp-guard-windows-amd64.exe"],
+              sums["mcp-guard-tray-windows-amd64.exe"],
+          ]
+          for h in manifest["architecture"]["64bit"]["hash"]:
+              assert re.fullmatch(r"[0-9a-f]{64}", h)
+          with open("dist/mcp-guard.scoop.json", "w", encoding="utf-8") as out:
+              json.dump(manifest, out, indent=4)
+              out.write("\n")
+          PYEOF
 
       - name: Upload verified release artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -131,7 +131,7 @@ with open("dist/mcp-guard.scoop.json", "w", encoding="utf-8") as out:
 
     steps:
       - name: Download verified release artifacts
-        uses: actions/download-artifact@eef61447b9ff4aafe5dcd4e0bbf5d482be7e7871 # v4.2.1
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release-dist
           path: dist/
@@ -143,7 +143,7 @@ with open("dist/mcp-guard.scoop.json", "w", encoding="utf-8") as out:
           (cd dist && sha256sum -c SHA256SUMS.txt)
 
       - name: Generate build provenance attestation
-        uses: actions/attest-build-provenance@173725a1209d09b31e93730fe7f1ff3ec2cae742 # v2.2.0
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: |
             dist/mcp-guard-*

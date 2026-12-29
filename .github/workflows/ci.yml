@@ -80,44 +80,46 @@ jobs:
           fi
           "./mcp-guard-bin${EXT}" scan --sarif test-report.sarif --fail-on none -- "./mcp-guard-bin${EXT}" evil-server
           PY="$(command -v python3 || command -v python)"
-          "$PY" -c 'import json, sys
-with open("test-report.sarif", "r", encoding="utf-8") as fh:
-    doc = json.load(fh)
-assert doc.get("$schema") == "https://json.schemastore.org/sarif-2.1.0.json", "bad $schema"
-assert doc.get("version") == "2.1.0", "bad version"
-runs = doc.get("runs")
-assert isinstance(runs, list) and len(runs) == 1, "expected 1 run"
-driver = runs[0]["tool"]["driver"]
-assert driver["name"] == "MCP-Guard" and driver["version"], "bad driver"
-assert isinstance(driver["rules"], list) and len(driver["rules"]) > 0, "expected rules"
-results = runs[0]["results"]
-assert isinstance(results, list) and len(results) > 0, "expected results"
-for r in results:
-    assert r["ruleId"] and r["level"] in ("error", "warning", "note")
-    assert r["message"]["text"]
-    assert len(r["locations"]) >= 1
-    uri = r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
-    assert "\\" not in uri and " " not in uri, f"invalid URI: {uri}"
-    assert len(r["partialFingerprints"]["primaryLocationLineHash"]) == 64
-print(f"SARIF 2.1.0 validated: {len(driver[\"rules\"])} rules, {len(results)} results")
-'
+          "$PY" - <<'PYEOF'
+          import json
+          with open("test-report.sarif", "r", encoding="utf-8") as fh:
+              doc = json.load(fh)
+          assert doc.get("$schema") == "https://json.schemastore.org/sarif-2.1.0.json", "bad $schema"
+          assert doc.get("version") == "2.1.0", "bad version"
+          runs = doc.get("runs")
+          assert isinstance(runs, list) and len(runs) == 1, "expected 1 run"
+          driver = runs[0]["tool"]["driver"]
+          assert driver["name"] == "MCP-Guard" and driver["version"], "bad driver"
+          assert isinstance(driver["rules"], list) and len(driver["rules"]) > 0, "expected rules"
+          results = runs[0]["results"]
+          assert isinstance(results, list) and len(results) > 0, "expected results"
+          for r in results:
+              assert r["ruleId"] and r["level"] in ("error", "warning", "note")
+              assert r["message"]["text"]
+              assert len(r["locations"]) >= 1
+              uri = r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+              assert "\\" not in uri and " " not in uri, f"invalid URI: {uri}"
+              assert len(r["partialFingerprints"]["primaryLocationLineHash"]) == 64
+          print(f"SARIF 2.1.0 validated: {len(driver['rules'])} rules, {len(results)} results")
+          PYEOF
           rm -f test-report.sarif
 
       - name: Validate Scoop manifest schema and checksum parity
         shell: bash
         run: |
           PY="$(command -v python3 || command -v python)"
-          "$PY" -c 'import json, re
-with open("packaging/scoop/mcp-guard.json", "r", encoding="utf-8") as fh:
-    m = json.load(fh)
-arch = m["architecture"]["64bit"]
-urls = arch["url"]
-hashes = arch["hash"]
-assert len(urls) == 2 and len(hashes) == len(urls), f"url/hash mismatch: {len(urls)} vs {len(hashes)}"
-for h in hashes:
-    assert re.fullmatch(r"[0-9a-f]{64}", h), f"invalid sha256 hash: {h}"
-print("Scoop manifest validated:", m["version"])
-'
+          "$PY" - <<'PYEOF'
+          import json, re
+          with open("packaging/scoop/mcp-guard.json", "r", encoding="utf-8") as fh:
+              m = json.load(fh)
+          arch = m["architecture"]["64bit"]
+          urls = arch["url"]
+          hashes = arch["hash"]
+          assert len(urls) == 2 and len(hashes) == len(urls), f"url/hash mismatch: {len(urls)} vs {len(hashes)}"
+          for h in hashes:
+              assert re.fullmatch(r"[0-9a-f]{64}", h), f"invalid sha256 hash: {h}"
+          print("Scoop manifest validated:", m["version"])
+          PYEOF
 
       - name: Check install.sh POSIX syntax
         if: runner.os != 'Windows'
