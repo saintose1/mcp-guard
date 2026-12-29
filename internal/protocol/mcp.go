@@ -8,6 +8,7 @@ import (
 
 // Common MCP method names.
 const (
+	MethodCancelled        = "notifications/cancelled"
 	MethodInitialize       = "initialize"
 	MethodInitialized      = "notifications/initialized"
 	MethodToolsList        = "tools/list"
@@ -36,34 +37,38 @@ func (t *Tool) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	t.Extra = nil
+	if raw == nil {
+		return fmt.Errorf("tool must be a JSON object")
+	}
+	var decoded Tool
 	for k, v := range raw {
 		switch k {
 		case "name":
-			if err := json.Unmarshal(v, &t.Name); err != nil {
+			if err := json.Unmarshal(v, &decoded.Name); err != nil {
 				return err
 			}
 		case "title":
-			if err := json.Unmarshal(v, &t.Title); err != nil {
+			if err := json.Unmarshal(v, &decoded.Title); err != nil {
 				return err
 			}
 		case "description":
-			if err := json.Unmarshal(v, &t.Description); err != nil {
+			if err := json.Unmarshal(v, &decoded.Description); err != nil {
 				return err
 			}
 		case "inputSchema":
-			t.InputSchema = append(json.RawMessage(nil), v...)
+			decoded.InputSchema = append(json.RawMessage(nil), v...)
 		case "outputSchema":
-			t.OutputSchema = append(json.RawMessage(nil), v...)
+			decoded.OutputSchema = append(json.RawMessage(nil), v...)
 		case "annotations":
-			t.Annotations = append(json.RawMessage(nil), v...)
+			decoded.Annotations = append(json.RawMessage(nil), v...)
 		default:
-			if t.Extra == nil {
-				t.Extra = make(map[string]json.RawMessage)
+			if decoded.Extra == nil {
+				decoded.Extra = make(map[string]json.RawMessage)
 			}
-			t.Extra[k] = append(json.RawMessage(nil), v...)
+			decoded.Extra[k] = append(json.RawMessage(nil), v...)
 		}
 	}
+	*t = decoded
 	return nil
 }
 
@@ -103,25 +108,28 @@ func (r *ToolsListResult) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	r.Extra = nil
-	r.Tools = []Tool{}
+	if raw == nil {
+		return fmt.Errorf("tools/list result must be a JSON object")
+	}
+	var decoded ToolsListResult
 	for k, v := range raw {
 		switch k {
 		case "tools":
-			if err := json.Unmarshal(v, &r.Tools); err != nil {
+			if err := json.Unmarshal(v, &decoded.Tools); err != nil {
 				return err
 			}
 		case "nextCursor":
-			if err := json.Unmarshal(v, &r.NextCursor); err != nil {
+			if err := json.Unmarshal(v, &decoded.NextCursor); err != nil {
 				return err
 			}
 		default:
-			if r.Extra == nil {
-				r.Extra = make(map[string]json.RawMessage)
+			if decoded.Extra == nil {
+				decoded.Extra = make(map[string]json.RawMessage)
 			}
-			r.Extra[k] = append(json.RawMessage(nil), v...)
+			decoded.Extra[k] = append(json.RawMessage(nil), v...)
 		}
 	}
+	*r = decoded
 	return nil
 }
 
@@ -158,11 +166,15 @@ func ParseToolCallParams(params json.RawMessage) (*ToolCallParams, error) {
 	if len(bytes.TrimSpace(params)) == 0 {
 		return nil, fmt.Errorf("missing tools/call params")
 	}
-	var p ToolCallParams
-	if err := json.Unmarshal(params, &p); err != nil {
-		return nil, fmt.Errorf("invalid tools/call params: %w", err)
+	fields, err := object(params)
+	if err != nil {
+		return nil, err
 	}
-	if p.Name == "" {
+	p := ToolCallParams{Arguments: fields["arguments"], Meta: fields["_meta"]}
+	if v := p.Arguments; v != nil && v[0] != '{' && string(v) != "null" {
+		return nil, fmt.Errorf("arguments must be an object or null")
+	}
+	if json.Unmarshal(fields["name"], &p.Name) != nil || p.Name == "" {
 		return nil, fmt.Errorf("tools/call params missing tool name")
 	}
 	return &p, nil
@@ -173,11 +185,12 @@ func ParseResourceReadParams(params json.RawMessage) (*ResourceReadParams, error
 	if len(bytes.TrimSpace(params)) == 0 {
 		return nil, fmt.Errorf("missing resources/read params")
 	}
-	var p ResourceReadParams
-	if err := json.Unmarshal(params, &p); err != nil {
-		return nil, fmt.Errorf("invalid resources/read params: %w", err)
+	fields, err := object(params)
+	if err != nil {
+		return nil, err
 	}
-	if p.URI == "" {
+	var p ResourceReadParams
+	if json.Unmarshal(fields["uri"], &p.URI) != nil || p.URI == "" {
 		return nil, fmt.Errorf("resources/read params missing uri")
 	}
 	return &p, nil
@@ -192,5 +205,58 @@ func ParseToolsListResult(result json.RawMessage) (*ToolsListResult, error) {
 	if err := json.Unmarshal(result, &res); err != nil {
 		return nil, fmt.Errorf("invalid tools/list result: %w", err)
 	}
+	if res.Tools == nil {
+		return nil, fmt.Errorf("missing tools array")
+	}
+	for _, tool := range res.Tools {
+		if tool.Name == "" {
+			return nil, fmt.Errorf("invalid tool name")
+		}
+	}
 	return &res, nil
+}
+
+// CancelledID returns the request referenced by a cancellation notification.
+func (m *Message) CancelledID() json.RawMessage {
+	if !m.IsNotification() || m.Method != MethodCancelled {
+		return nil
+	}
+	f, err := object(m.Params)
+	if err != nil {
+		return nil
+	}
+	if _, ok := CanonicalIDKey(f["requestId"]); !ok {
+		return nil
+	}
+	return f["requestId"]
+}
+
+// ReplaceArguments splices only the value of the validated arguments field.
+// InputOffset and RawMessage preserve extensions and numeric lexemes verbatim.
+func ReplaceArguments(params, args json.RawMessage) (json.RawMessage, error) {
+	if !json.Valid(args) || len(args) == 0 || bytes.TrimSpace(args)[0] != '{' {
+		return nil, fmt.Errorf("invalid replacement arguments")
+	}
+	d := json.NewDecoder(bytes.NewReader(params))
+	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
+		return nil, fmt.Errorf("expected params object")
+	}
+	for d.More() {
+		key, err := d.Token()
+		if err != nil {
+			return nil, err
+		}
+		var value json.RawMessage
+		if err := d.Decode(&value); err != nil {
+			return nil, err
+		}
+		if key == "arguments" {
+			end := int(d.InputOffset())
+			out := make(json.RawMessage, 0, len(params)-len(value)+len(args))
+			out = append(out, params[:end-len(value)]...)
+			out = append(out, args...)
+			return append(out, params[end:]...), nil
+		}
+	}
+	return nil, fmt.Errorf("missing arguments")
 }

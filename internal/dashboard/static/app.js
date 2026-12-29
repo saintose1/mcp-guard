@@ -50,8 +50,16 @@
     pinStatusFilter: "ALL",
     search: "",
     expandedOverviewId: null,
-    expandedTrafficId: null
+    expandedTrafficId: null,
+    defaultTimeoutSeconds: 60,
+    telemetryStale: false,
+    approvalErrors: {}
   };
+
+  let telemetryAbort = null;
+  let lastModalOpener = null;
+  let rafRenderScheduled = false;
+  const dirtyViews = new Set();
 
   const els = {
     shell: document.getElementById("app-shell"),
@@ -107,6 +115,9 @@
   };
 
   let telemetryRefreshTimer = null;
+  let telemetryRequestSeq = 0;
+  let eventSequence = 0;
+  const inFlightApprovals = new Set();
   let webNotifyEnabled = false;
   let knownApprovalIds = new Set();
 
@@ -236,14 +247,55 @@
     }).join("") + "</div>";
   }
 
+  /* Lossless JSON formatter preserving exact >53-bit numeric lexemes like 9007199254740993 (MG-086). */
   function formatArgsPretty(raw) {
     if (!raw) return "";
-    try {
-      const parsed = JSON.parse(raw);
-      return JSON.stringify(parsed, null, 2);
-    } catch (_) {
-      return String(raw);
+    const src = String(raw).trim();
+    if (!src || (src[0] !== "{" && src[0] !== "[")) {
+      return src;
     }
+    let out = "";
+    let indent = 0;
+    let inStr = false;
+    let esc = false;
+    for (let i = 0; i < src.length; i++) {
+      const ch = src[i];
+      if (inStr) {
+        out += ch;
+        if (esc) {
+          esc = false;
+        } else if (ch === "\\") {
+          esc = true;
+        } else if (ch === '"') {
+          inStr = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inStr = true;
+        out += ch;
+      } else if (ch === "{" || ch === "[") {
+        let j = i + 1;
+        while (j < src.length && /\s/.test(src[j])) j++;
+        if (j < src.length && ((ch === "{" && src[j] === "}") || (ch === "[" && src[j] === "]"))) {
+          out += ch + src[j];
+          i = j;
+        } else {
+          indent++;
+          out += ch + "\n" + "  ".repeat(indent);
+        }
+      } else if (ch === "}" || ch === "]") {
+        indent = Math.max(0, indent - 1);
+        out += "\n" + "  ".repeat(indent) + ch;
+      } else if (ch === ",") {
+        out += ",\n" + "  ".repeat(indent);
+      } else if (ch === ":") {
+        out += ": ";
+      } else if (!/\s/.test(ch)) {
+        out += ch;
+      }
+    }
+    return out;
   }
 
   function renderEventDetailRow(ev, colspan) {
@@ -305,9 +357,31 @@
     }
 
     els.shell.classList.remove("mobile-open");
+    if (dirtyViews.has(viewName)) {
+      dirtyViews.delete(viewName);
+      if (viewName === "overview") renderOverviewTable();
+      else if (viewName === "traffic") renderTrafficFeed();
+      else if (viewName === "approvals") renderApprovalsHistory();
+      else if (viewName === "pins") renderPinsView();
+    }
     if (viewName === "overview") {
       requestAnimationFrame(renderTelemetryChart);
     }
+  }
+
+  /* Coalesce rapid SSE updates into one rAF render pass and skip hidden views (MG-085). */
+  function scheduleEventRender() {
+    ["overview", "traffic", "approvals"].forEach(function (v) {
+      if (v !== state.view) dirtyViews.add(v);
+    });
+    if (rafRenderScheduled) return;
+    rafRenderScheduled = true;
+    requestAnimationFrame(function () {
+      rafRenderScheduled = false;
+      if (state.view === "overview") renderOverviewTable();
+      else if (state.view === "traffic") renderTrafficFeed();
+      else if (state.view === "approvals") renderApprovalsHistory();
+    });
   }
 
   function renderSidebarCounts() {
@@ -358,7 +432,9 @@
     const redactedCount = summary ? summary.redacted_total : (state.stats.redacted_count || 0);
 
     els.ovCalls.textContent = formatNumber(totalCalls);
-    if (summary && summary.delta_pct !== null && summary.delta_pct !== undefined) {
+    if (state.telemetryStale) {
+      els.ovCallsSub.textContent = "Stale telemetry · retrying";
+    } else if (summary && summary.delta_pct !== null && summary.delta_pct !== undefined) {
       const sign = summary.delta_pct >= 0 ? "+" : "";
       els.ovCallsSub.textContent = sign + summary.delta_pct + "% vs previous window";
     } else {
@@ -545,10 +621,11 @@
     els.approvalsPendingMeta.textContent = list.length + " waiting";
 
     if (list.length === 0) {
+      const timeoutLabel = (state.defaultTimeoutSeconds || 60) + "s";
       els.pendingGateBody.innerHTML =
         '<div class="gate-empty">' +
           '<div class="gate-empty-title"><span class="status-dot ok"></span>All clear</div>' +
-          '<div class="gate-empty-sub">Fail-closed gate armed · 60s timeout</div>' +
+          '<div class="gate-empty-sub">Fail-closed gate armed · ' + escapeHtml(timeoutLabel) + " timeout</div>" +
         "</div>";
       els.approvalsFullList.innerHTML = '<div class="empty-block">No pending HITL approval requests</div>';
       return;
@@ -566,6 +643,10 @@
     const remSec = Math.max(0, Math.ceil((new Date(req.expires_at).getTime() - now) / 1000));
     const target = req.tool ? req.server + " · " + req.tool : req.server + " · " + (req.resource_uri || req.method);
     const argsStr = formatArgsPretty(req.arguments || req.reason || "");
+    const errMsg = state.approvalErrors[req.id] || "";
+    const digestHint = !req.arguments && req.arguments_digest
+      ? "args sha256:" + String(req.arguments_digest).slice(0, 16)
+      : (!req.resource_uri && req.resource_digest ? "resource sha256:" + String(req.resource_digest).slice(0, 16) : "");
 
     return (
       '<div class="gate-inset" data-approval-id="' + escapeHtml(req.id) + '">' +
@@ -574,11 +655,13 @@
           '<span class="gate-timer" data-expires="' + escapeHtml(req.expires_at) + '">' + remSec + "s</span>" +
         "</div>" +
         (argsStr ? '<pre class="gate-code">' + escapeHtml(argsStr) + "</pre>" : "") +
+        (digestHint ? '<div class="gate-reason mono">' + escapeHtml(digestHint) + "</div>" : "") +
         (req.reason && req.arguments ? '<div class="gate-reason">' + escapeHtml(req.reason) + "</div>" : "") +
+        (errMsg ? '<div class="gate-reason danger" role="alert">' + escapeHtml(errMsg) + "</div>" : "") +
       "</div>" +
       '<div class="gate-actions">' +
         '<button class="btn btn-primary" data-decision="allow_once" data-id="' + escapeHtml(req.id) + '" type="button">Allow once' + (showHotkeys ? '<kbd class="keycap">A</kbd>' : "") + "</button>" +
-        '<button class="btn btn-secondary" data-decision="allow_session" data-id="' + escapeHtml(req.id) + '" type="button">Session</button>' +
+        (req.can_allow_session ? '<button class="btn btn-secondary" data-decision="allow_session" data-id="' + escapeHtml(req.id) + '" type="button">Session</button>' : "") +
         '<button class="btn btn-danger" data-decision="deny" data-id="' + escapeHtml(req.id) + '" type="button">Deny' + (showHotkeys ? '<kbd class="keycap">D</kbd>' : "") + "</button>" +
       "</div>"
     );
@@ -770,8 +853,8 @@
               '<span class="quiet-tag">' + escapeHtml(p.mode || "tofu") + "</span>" +
             "</div>" +
             '<div class="stack-actions">' +
-              (canApprove ? '<button class="btn btn-primary btn-sm" data-pin-action="approve" data-server="' + escapeHtml(p.server) + '" data-tool="' + escapeHtml(p.tool) + '" type="button">Approve</button>' : "") +
-              (canRevoke ? '<button class="btn btn-danger btn-sm" data-pin-action="revoke" data-server="' + escapeHtml(p.server) + '" data-tool="' + escapeHtml(p.tool) + '" type="button">Revoke</button>' : "") +
+              (canApprove ? '<button class="btn btn-primary btn-sm" data-pin-action="approve" data-server="' + escapeHtml(p.server) + '" data-tool="' + escapeHtml(p.tool) + '" data-pending-hash="' + escapeHtml(p.pending_hash || p.hash || "") + '" data-revision="' + escapeHtml(String(p.revision || 0)) + '" type="button">Approve</button>' : "") +
+              (canRevoke ? '<button class="btn btn-danger btn-sm" data-pin-action="revoke" data-server="' + escapeHtml(p.server) + '" data-tool="' + escapeHtml(p.tool) + '" data-revision="' + escapeHtml(String(p.revision || 0)) + '" type="button">Revoke</button>' : "") +
             "</div>" +
           "</div>" +
           '<div class="pin-meta-row">' +
@@ -784,13 +867,25 @@
     }).join("");
   }
 
-  /* Harness Detail View */
+  function isLocalProxyEndpoint(urlStr) {
+    if (!urlStr) return false;
+    try {
+      const u = new URL(urlStr);
+      const h = (u.hostname || "").toLowerCase();
+      return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /* Harness Detail View (MG-111: distinguish direct remote, wrapper configured, and active) */
   function renderHarnessDetail() {
     const h = state.harnesses.find(function (x) { return x.id === state.selectedHarnessId; });
     if (!h) return;
 
     els.harnessDetailTitle.textContent = h.name;
-    els.harnessDetailPath.textContent = h.config_path + (h.installed ? "" : " (not detected)");
+    const errSuffix = Array.isArray(h.errors) && h.errors.length > 0 ? " · " + h.errors.length + " config error(s)" : "";
+    els.harnessDetailPath.textContent = h.config_path + (h.installed ? errSuffix : " (not detected)" + errSuffix);
 
     if (!h.servers || h.servers.length === 0) {
       els.harnessServersBody.innerHTML = '<tr class="empty-row"><td colspan="5">No MCP servers configured in this harness</td></tr>';
@@ -798,11 +893,18 @@
     }
 
     els.harnessServersBody.innerHTML = h.servers.map(function (srv) {
-      const prot = srv.transport === "remote"
-        ? '<span class="verdict-cell"><span class="status-dot muted"></span>Remote proxy</span>'
-        : srv.wrapped
-          ? '<span class="verdict-cell"><span class="status-dot ok"></span>Protected</span>'
-          : '<span class="verdict-cell"><span class="status-dot amber"></span>Unprotected</span>';
+      let prot;
+      if (srv.transport === "remote") {
+        prot = isLocalProxyEndpoint(srv.url)
+          ? '<span class="verdict-cell"><span class="status-dot ok"></span>Local proxy URL</span>'
+          : '<span class="verdict-cell"><span class="status-dot muted"></span>Direct remote (unverified)</span>';
+      } else if (srv.wrapped) {
+        prot = h.active_in_hub
+          ? '<span class="verdict-cell"><span class="status-dot ok"></span>Protected (active)</span>'
+          : '<span class="verdict-cell"><span class="status-dot ok"></span>Wrapper configured</span>';
+      } else {
+        prot = '<span class="verdict-cell"><span class="status-dot amber"></span>Unprotected</span>';
+      }
       const target = srv.transport === "remote" ? (srv.url || "-") : (srv.command || "-");
       const canScan = srv.transport === "stdio";
       return (
@@ -841,16 +943,30 @@
     }
   }
 
+  function getModalFocusables() {
+    return Array.from(
+      els.scanModal.querySelectorAll('button:not([disabled]), select:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])')
+    );
+  }
+
   function openScanModal(presetValue) {
+    lastModalOpener = document.activeElement;
     populateScanTargets();
     if (presetValue) {
       els.scanTargetSelect.value = presetValue;
     }
     els.scanModal.classList.remove("hidden");
+    requestAnimationFrame(function () {
+      if (els.scanTargetSelect) els.scanTargetSelect.focus();
+    });
   }
 
   function closeScanModal() {
     els.scanModal.classList.add("hidden");
+    if (lastModalOpener && typeof lastModalOpener.focus === "function") {
+      lastModalOpener.focus();
+    }
+    lastModalOpener = null;
   }
 
   async function runScanFromModal() {
@@ -933,15 +1049,78 @@
     return resp.json();
   }
 
+  function mergeEventIntoState(ev) {
+    if (!ev) return;
+    if (typeof ev.seq === "number" && ev.seq > 0) {
+      if (ev.seq <= eventSequence) {
+        if (ev.id && state.events.some(function (x) { return x.id === ev.id; })) {
+          return;
+        }
+      } else {
+        eventSequence = ev.seq;
+      }
+    }
+    if (ev.id && state.events.some(function (x) { return x.id === ev.id; })) {
+      return;
+    }
+    state.events.push(ev);
+    if (state.events.length > 1000) state.events.shift();
+  }
+
+  function applyEventSnapshot(list, snapSeq) {
+    if (!Array.isArray(list)) return;
+    if (typeof snapSeq === "number" && snapSeq > 0 && snapSeq < eventSequence) {
+      return;
+    }
+    const seen = new Set();
+    const merged = [];
+    list.forEach(function (ev) {
+      if (!ev) return;
+      if (ev.id) {
+        if (seen.has(ev.id)) return;
+        seen.add(ev.id);
+      }
+      if (typeof ev.seq === "number" && ev.seq > eventSequence) {
+        eventSequence = ev.seq;
+      }
+      merged.push(ev);
+    });
+    if (typeof snapSeq === "number" && snapSeq > eventSequence) {
+      eventSequence = snapSeq;
+    }
+    state.events = merged.slice(-1000);
+  }
+
   async function fetchTelemetry() {
+    const reqWindow = state.window;
+    const reqGen = ++telemetryRequestSeq;
+    if (telemetryAbort) {
+      try { telemetryAbort.abort(); } catch (_) {}
+    }
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    telemetryAbort = controller;
     try {
-      const r = await fetch("/api/telemetry?window=" + encodeURIComponent(state.window));
+      const r = await fetch(
+        "/api/telemetry?window=" + encodeURIComponent(reqWindow),
+        controller ? { signal: controller.signal } : undefined
+      );
+      if (reqGen !== telemetryRequestSeq || reqWindow !== state.window) return;
       if (r.ok) {
         state.telemetry = await r.json();
+        state.telemetryStale = false;
         renderOverviewStats();
         renderTelemetryChart();
+      } else {
+        state.telemetryStale = true;
+        renderOverviewStats();
       }
-    } catch (_) {}
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (reqGen === telemetryRequestSeq) {
+        state.telemetryStale = true;
+        renderOverviewStats();
+      }
+    }
   }
 
   function scheduleTelemetryRefresh() {
@@ -953,6 +1132,7 @@
   }
 
   async function refreshAll() {
+    const startSeq = eventSequence;
     try {
       const [evR, stR, apR, pnR, hrR, tlR] = await Promise.all([
         fetch("/api/events?limit=500"),
@@ -962,7 +1142,9 @@
         fetch("/api/harnesses"),
         fetch("/api/telemetry?window=" + encodeURIComponent(state.window))
       ]);
-      if (evR.ok) state.events = await evR.json();
+      if (evR.ok && startSeq === eventSequence) {
+        applyEventSnapshot(await evR.json(), 0);
+      }
       if (stR.ok) state.stats = await stR.json();
       if (apR.ok) state.approvals = await apR.json();
       if (pnR.ok) state.pins = await pnR.json();
@@ -1002,7 +1184,12 @@
     };
     es.addEventListener("init", function (e) {
       const data = JSON.parse(e.data);
-      if (Array.isArray(data.events)) state.events = data.events;
+      if (typeof data.default_timeout_seconds === "number" && data.default_timeout_seconds > 0) {
+        state.defaultTimeoutSeconds = data.default_timeout_seconds;
+      }
+      if (Array.isArray(data.events)) {
+        applyEventSnapshot(data.events, typeof data.last_seq === "number" ? data.last_seq : 0);
+      }
       if (data.stats) state.stats = data.stats;
       if (Array.isArray(data.approvals)) {
         state.approvals = data.approvals;
@@ -1014,11 +1201,8 @@
     });
     es.addEventListener("event", function (e) {
       const ev = JSON.parse(e.data);
-      state.events.push(ev);
-      if (state.events.length > 1000) state.events.shift();
-      renderOverviewTable();
-      renderTrafficFeed();
-      renderApprovalsHistory();
+      mergeEventIntoState(ev);
+      scheduleEventRender();
       scheduleTelemetryRefresh();
 
       const act = (ev.action || "").toUpperCase();
@@ -1059,11 +1243,33 @@
   }
 
   /* Interactions */
+  function setApprovalButtonsDisabled(id, disabled) {
+    document.querySelectorAll('button[data-decision][data-id="' + CSS.escape(id) + '"]').forEach(function (b) {
+      b.disabled = disabled;
+    });
+  }
+
   async function resolveApproval(id, decision) {
+    if (!id || inFlightApprovals.has(id)) return;
+    inFlightApprovals.add(id);
+    delete state.approvalErrors[id];
+    setApprovalButtonsDisabled(id, true);
     try {
       await postJSON("/api/approvals/resolve", { id: id, decision: decision });
+      delete state.approvalErrors[id];
     } catch (err) {
       console.error("Resolve approval failed:", err);
+      state.approvalErrors[id] = "Decision failed: " + (err && err.message ? err.message : "network error");
+      const r = await fetch("/api/approvals").catch(function () { return null; });
+      if (r && r.ok) {
+        state.approvals = await r.json();
+        renderSidebarCounts();
+        renderPendingGate();
+      } else {
+        renderPendingGate();
+      }
+    } finally {
+      inFlightApprovals.delete(id);
     }
   }
 
@@ -1260,9 +1466,20 @@
     const action = btn.getAttribute("data-pin-action");
     const server = btn.getAttribute("data-server");
     const tool = btn.getAttribute("data-tool");
+    const pendingHash = btn.getAttribute("data-pending-hash") || "";
+    const revision = parseInt(btn.getAttribute("data-revision") || "0", 10) || 0;
     btn.disabled = true;
     try {
-      await postJSON("/api/pins/" + action, { server: server, tool: tool });
+      const payload = { server: server, tool: tool };
+      if (action === "approve") {
+        if (pendingHash) payload.expected_pending_hash = pendingHash;
+        if (revision > 0) payload.expected_revision = revision;
+      } else if (action === "revoke") {
+        if (revision > 0) payload.expected_revision = revision;
+      } else if (action === "reset") {
+        payload.all = false;
+      }
+      await postJSON("/api/pins/" + action, payload);
       const r = await fetch("/api/pins");
       if (r.ok) {
         state.pins = await r.json();
@@ -1272,7 +1489,15 @@
       }
     } catch (err) {
       console.error("Pin action failed:", err);
-      btn.disabled = false;
+      const r = await fetch("/api/pins").catch(function () { return null; });
+      if (r && r.ok) {
+        state.pins = await r.json();
+        renderSidebarCounts();
+        renderOverviewStats();
+        renderPinsView();
+      } else {
+        btn.disabled = false;
+      }
     }
   });
 
@@ -1282,24 +1507,68 @@
     if (!btn) return;
     const id = btn.getAttribute("data-id");
     const decision = btn.getAttribute("data-decision");
-    btn.disabled = true;
     resolveApproval(id, decision);
   }
 
   els.pendingGateBody.addEventListener("click", handleApprovalClick);
   els.approvalsFullList.addEventListener("click", handleApprovalClick);
 
-  /* Keyboard shortcuts (/, 1-4, A/D for pending gate, Escape) */
-  document.addEventListener("keydown", function (e) {
-    const tag = (e.target && e.target.tagName || "").toLowerCase();
-    const isTyping = tag === "input" || tag === "textarea" || tag === "select";
+  function getVisibleActiveApproval() {
+    if (state.view !== "overview" && state.view !== "approvals") return null;
+    if (!els.scanModal.classList.contains("hidden")) return null;
+    const container = state.view === "overview" ? els.pendingGateBody : els.approvalsFullList;
+    if (!container) return null;
+    const card = container.querySelector(".gate-inset[data-approval-id]");
+    if (!card) return null;
+    const id = card.getAttribute("data-approval-id");
+    if (!id || inFlightApprovals.has(id)) return null;
+    const req = (state.approvals || []).find(function (a) { return a.id === id; });
+    if (!req) return null;
+    const expMs = new Date(req.expires_at).getTime();
+    if (!isNaN(expMs) && expMs <= Date.now()) return null;
+    return req;
+  }
 
-    if (e.key === "Escape") {
-      if (!els.scanModal.classList.contains("hidden")) {
+  /* Keyboard shortcuts & modal focus trap (MG-048, MG-084) */
+  document.addEventListener("keydown", function (e) {
+    if (e.isComposing) return;
+    const modalOpen = !els.scanModal.classList.contains("hidden");
+
+    if (modalOpen) {
+      if (e.key === "Escape") {
+        e.preventDefault();
         closeScanModal();
         return;
       }
-      if (isTyping && e.target === els.globalSearch) {
+      if (e.key === "Tab") {
+        const focusables = getModalFocusables();
+        if (focusables.length > 0) {
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          if (e.shiftKey) {
+            if (document.activeElement === first || !els.scanModal.contains(document.activeElement)) {
+              e.preventDefault();
+              last.focus();
+            }
+          } else {
+            if (document.activeElement === last || !els.scanModal.contains(document.activeElement)) {
+              e.preventDefault();
+              first.focus();
+            }
+          }
+        }
+        return;
+      }
+      // Suppress all background shortcuts (/, 1-4, A/D) while modal dialog is active.
+      return;
+    }
+
+    const targetEl = e.target;
+    const tag = (targetEl && targetEl.tagName || "").toLowerCase();
+    const isTyping = tag === "input" || tag === "textarea" || tag === "select" || Boolean(targetEl && targetEl.isContentEditable);
+
+    if (e.key === "Escape") {
+      if (isTyping && targetEl === els.globalSearch) {
         els.globalSearch.blur();
       }
       return;
@@ -1318,16 +1587,16 @@
     if (e.key === "3") { setView("approvals"); return; }
     if (e.key === "4") { setView("pins"); return; }
 
-    if (!els.scanModal.classList.contains("hidden")) return;
+    if (e.repeat) return;
 
-    if (state.approvals.length > 0) {
-      const top = state.approvals[0];
+    const visibleReq = getVisibleActiveApproval();
+    if (visibleReq) {
       if (e.key === "a" || e.key === "A") {
         e.preventDefault();
-        resolveApproval(top.id, "allow_once");
+        resolveApproval(visibleReq.id, "allow_once");
       } else if (e.key === "d" || e.key === "D") {
         e.preventDefault();
-        resolveApproval(top.id, "deny");
+        resolveApproval(visibleReq.id, "deny");
       }
     }
   });

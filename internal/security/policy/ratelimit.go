@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -12,26 +13,35 @@ import (
 	"github.com/saintose1/mcp-guard/internal/security/pinning"
 )
 
+const (
+	// DefaultMaxLimiterKeys bounds per-tool state map memory while never evicting
+	// keys with an active circuit-breaker cooldown (MG-081).
+	DefaultMaxLimiterKeys = 4096
+)
+
 type toolTrafficState struct {
-	timestamps     []time.Time
-	lastCallHash   string
-	consecutive    int
-	loopStartedAt  time.Time
-	trippedUntil   time.Time
+	timestamps    []time.Time
+	lastCallHash  string
+	consecutive   int
+	loopStartedAt time.Time
+	trippedUntil  time.Time
+	lastActivity  time.Time
 }
 
 // Limiter enforces per-tool sliding-window rate limits and detects identical-call loops.
 type Limiter struct {
-	mu     sync.Mutex
-	states map[string]*toolTrafficState
-	nowFn  func() time.Time
+	mu      sync.Mutex
+	states  map[string]*toolTrafficState
+	maxKeys int
+	nowFn   func() time.Time
 }
 
 // NewLimiter returns a thread-safe rate limiter and loop circuit-breaker.
 func NewLimiter() *Limiter {
 	return &Limiter{
-		states: make(map[string]*toolTrafficState),
-		nowFn:  time.Now,
+		states:  make(map[string]*toolTrafficState),
+		maxKeys: DefaultMaxLimiterKeys,
+		nowFn:   time.Now,
 	}
 }
 
@@ -41,18 +51,33 @@ func (l *Limiter) Check(cfg config.RateLimitConfig, server, tool string, rawArgs
 		return nil
 	}
 
-	now := l.nowFn().UTC()
-	key := server + "::" + tool
+	key := server + "\x00" + tool
 	callHash := fingerprintCall(rawArgs)
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	// Capture timestamp under the lock so per-key slices stay strictly monotonic (MG-081).
+	now := l.nowFn().UTC()
+
+	window := time.Duration(cfg.LoopWindowSeconds) * time.Second
+	if window <= 0 {
+		window = 60 * time.Second
+	}
+	idleCutoff := time.Minute
+	if window > idleCutoff {
+		idleCutoff = window
+	}
+
 	st, ok := l.states[key]
 	if !ok {
+		if l.maxKeys > 0 && len(l.states) >= l.maxKeys {
+			l.evictIdleLocked(now, idleCutoff)
+		}
 		st = &toolTrafficState{}
 		l.states[key] = st
 	}
+	st.lastActivity = now
 
 	// 1. Check active circuit-breaker cooldown.
 	if !st.trippedUntil.IsZero() && now.Before(st.trippedUntil) {
@@ -74,10 +99,6 @@ func (l *Limiter) Check(cfg config.RateLimitConfig, server, tool string, rawArgs
 
 	// 2. Check identical-call loop detector.
 	if cfg.LoopThreshold > 0 {
-		window := time.Duration(cfg.LoopWindowSeconds) * time.Second
-		if window <= 0 {
-			window = 60 * time.Second
-		}
 		if st.lastCallHash == callHash && !st.loopStartedAt.IsZero() && now.Sub(st.loopStartedAt) <= window {
 			st.consecutive++
 		} else {
@@ -101,16 +122,25 @@ func (l *Limiter) Check(cfg config.RateLimitConfig, server, tool string, rawArgs
 		}
 	}
 
-	// 3. Sliding 60-second window rate limit.
+	// 3. Sliding 60-second window rate limit using O(log n) expired-prefix trim (MG-081).
 	if cfg.MaxCallsPerMinute > 0 {
 		cutoff := now.Add(-1 * time.Minute)
-		kept := st.timestamps[:0]
-		for _, ts := range st.timestamps {
-			if ts.After(cutoff) {
-				kept = append(kept, ts)
+		if len(st.timestamps) > 0 && !st.timestamps[0].After(cutoff) {
+			drop := sort.Search(len(st.timestamps), func(i int) bool {
+				return st.timestamps[i].After(cutoff)
+			})
+			if drop >= len(st.timestamps) {
+				st.timestamps = st.timestamps[:0]
+			} else if drop > 0 {
+				// Copy into front periodically to prevent backing-array growth while avoiding O(n) every call.
+				st.timestamps = st.timestamps[drop:]
+				if cap(st.timestamps) > 64 && len(st.timestamps)*2 < cap(st.timestamps) {
+					compacted := make([]time.Time, len(st.timestamps))
+					copy(compacted, st.timestamps)
+					st.timestamps = compacted
+				}
 			}
 		}
-		st.timestamps = kept
 		if len(st.timestamps) >= cfg.MaxCallsPerMinute {
 			return &Violation{
 				Category: "ratelimit",
@@ -124,6 +154,31 @@ func (l *Limiter) Check(cfg config.RateLimitConfig, server, tool string, rawArgs
 	}
 
 	return nil
+}
+
+// evictIdleLocked removes expired inactive keys first, and if still at capacity evicts the
+// oldest non-tripped key so active circuit-breaker cooldowns are never dropped (MG-081).
+func (l *Limiter) evictIdleLocked(now time.Time, idleWindow time.Duration) {
+	oldestKey := ""
+	var oldestTime time.Time
+
+	for k, st := range l.states {
+		// Never evict an active cooldown entry.
+		if !st.trippedUntil.IsZero() && now.Before(st.trippedUntil) {
+			continue
+		}
+		if now.Sub(st.lastActivity) > idleWindow {
+			delete(l.states, k)
+			continue
+		}
+		if oldestKey == "" || st.lastActivity.Before(oldestTime) {
+			oldestKey = k
+			oldestTime = st.lastActivity
+		}
+	}
+	if len(l.states) >= l.maxKeys && oldestKey != "" {
+		delete(l.states, oldestKey)
+	}
 }
 
 func fingerprintCall(rawArgs json.RawMessage) string {

@@ -35,18 +35,21 @@ func (s IconState) String() string {
 
 // Snapshot is an immutable view of live tray state for rendering tooltips, icons, and menus.
 type Snapshot struct {
-	State          IconState
-	TotalCalls     int
-	BlockedCount   int
-	RedactedCount  int
-	PendingCount   int
-	RugPullCount   int
-	HasUnreadAlert bool
-	LastTargetHash string
-	HubAddr        string
-	OwnedHub       bool
-	Connected      bool
-	Tooltip        string
+	State              IconState
+	TotalCalls         int
+	BlockedCount       int
+	RedactedCount      int
+	PendingCount       int
+	RugPullCount       int // Currently active rug-pull pins only (MG-059)
+	HistoricalRugPulls int // Cumulative historical rug-pull audit events
+	HasUnreadAlert     bool
+	LastTargetHash     string
+	HubAddr            string
+	OwnedHub           bool
+	Connected          bool
+	EverConnected      bool
+	Stale              bool
+	Tooltip            string
 }
 
 // StateMachine tracks live Hub telemetry and transitions tray icon state cleanly:
@@ -86,6 +89,12 @@ func (m *StateMachine) SetConnected(connected bool) Snapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.snap.Connected = connected
+	if connected {
+		m.snap.EverConnected = true
+		m.snap.Stale = false
+	} else if m.snap.EverConnected {
+		m.snap.Stale = true
+	}
 	m.recomputeLocked()
 	return m.snap
 }
@@ -96,9 +105,12 @@ func (m *StateMachine) ApplyInit(stats audit.Stats, approvals []hitl.ApprovalReq
 	defer m.mu.Unlock()
 
 	m.snap.Connected = true
+	m.snap.EverConnected = true
+	m.snap.Stale = false
 	m.snap.TotalCalls = stats.TotalCalls
 	m.snap.BlockedCount = stats.BlockedCount
 	m.snap.RedactedCount = stats.RedactedCount
+	m.snap.HistoricalRugPulls = stats.RugPullCount
 	m.snap.PendingCount = len(approvals)
 
 	rugPulls := 0
@@ -108,6 +120,8 @@ func (m *StateMachine) ApplyInit(stats audit.Stats, approvals []hitl.ApprovalReq
 		}
 	}
 	m.snap.RugPullCount = rugPulls
+	// Replace seenReqs completely on SSE init so stale IDs across reconnects never accumulate (MG-098).
+	m.seenReqs = make(map[string]struct{}, len(approvals))
 	for _, a := range approvals {
 		if a.ID != "" {
 			m.seenReqs[a.ID] = struct{}{}
@@ -123,16 +137,15 @@ func (m *StateMachine) ApplyInit(stats audit.Stats, approvals []hitl.ApprovalReq
 	return m.snap
 }
 
-// ApplyStats updates aggregated counters from an SSE `stats` event.
+// ApplyStats updates aggregated counters from an SSE `stats` event without clobbering
+// active rug-pull pin counts with historical event totals (MG-059).
 func (m *StateMachine) ApplyStats(stats audit.Stats) Snapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.snap.TotalCalls = stats.TotalCalls
 	m.snap.BlockedCount = stats.BlockedCount
 	m.snap.RedactedCount = stats.RedactedCount
-	if stats.RugPullCount > m.snap.RugPullCount {
-		m.snap.RugPullCount = stats.RugPullCount
-	}
+	m.snap.HistoricalRugPulls = stats.RugPullCount
 	m.recomputeLocked()
 	return m.snap
 }
@@ -229,7 +242,7 @@ func (m *StateMachine) recomputeLocked() {
 	switch {
 	case m.snap.HasUnreadAlert:
 		m.snap.State = StateAlert
-	case m.snap.PendingCount > 0:
+	case m.snap.PendingCount > 0 || !m.snap.Connected && m.snap.Stale:
 		m.snap.State = StateAttention
 	default:
 		m.snap.State = StateCalm
@@ -239,10 +252,14 @@ func (m *StateMachine) recomputeLocked() {
 
 func formatTooltip(s Snapshot) string {
 	var statusLabel string
-	switch s.State {
-	case StateAlert:
+	switch {
+	case !s.Connected && s.EverConnected:
+		statusLabel = "Offline (stale)"
+	case !s.Connected:
+		statusLabel = "Connecting"
+	case s.State == StateAlert:
 		statusLabel = "Alert"
-	case StateAttention:
+	case s.State == StateAttention:
 		statusLabel = "Pending Gate"
 	default:
 		statusLabel = "Protected"

@@ -6,9 +6,9 @@ MCP-Guard ships with a built-in, open, zero-mock benchmark suite (`internal/benc
 
 ---
 
-## Measured Results (`v0.4.0`)
+## Measured Results (`v0.5.0`)
 
-Captured from a pure-Go (`CGO_ENABLED=0`) release binary via `mcp-guard bench --markdown`:
+Captured from a pure-Go (`CGO_ENABLED=0`) release binary via `mcp-guard bench --iterations 1000 --markdown`:
 
 | Category | Type | Cases | Passed | Result |
 | --- | --- | ---: | ---: | ---: |
@@ -24,11 +24,11 @@ Captured from a pure-Go (`CGO_ENABLED=0`) release binary via `mcp-guard bench --
 
 | Pipeline Latency (1000 full request+response iterations) | p50 | p95 | p99 | Throughput |
 | --- | ---: | ---: | ---: | ---: |
-| `ProcessClientPacket` + `ProcessServerPacket` (`go1.27.5`, `windows/amd64`) | 1443.0 µs | 2016.4 µs | 2514.7 µs | 763 calls/s |
+| `ProcessClientPacket` + `ProcessServerPacket` (`go1.27.5`, `windows/amd64`) | 1508.2 µs | 2032.5 µs | 2526.6 µs | 661 calls/s |
 
 ### Reference Environment
 
-- **Version:** `mcp-guard 0.4.0` (`CGO_ENABLED=0`, `-trimpath -ldflags="-s -w"`)
+- **Version:** `mcp-guard 0.5.0` (`CGO_ENABLED=0`, `-trimpath -ldflags="-s -w"`)
 - **Runtime:** `go1.27.5` (`windows/amd64`, 32 logical CPUs)
 - **Preset under test:** Default `developer` preset (all guards active: Tool Pinning TOFU, Poisoning/Unicode Detector, Filesystem Sandbox, Shell Guard, SQL Guard, SSRF Guard, Bidirectional DLP, Rate/Loop checks)
 

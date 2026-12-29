@@ -8,30 +8,33 @@ import (
 	"time"
 )
 
-func configureChildProc(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Setpgid: true,
+func startChild(cmd *exec.Cmd, logf func(string, ...any)) (func(), error) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		return nil, err
 	}
-}
-
-func terminateChildProc(cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil {
-		return
-	}
-	pid := cmd.Process.Pid
-	if pid <= 0 {
-		return
-	}
-	// Try graceful SIGTERM to process group first.
-	_ = syscall.Kill(-pid, syscall.SIGTERM)
-	done := make(chan struct{})
-	go func() {
-		_, _ = cmd.Process.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(1500 * time.Millisecond):
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
-	}
+	group := -cmd.Process.Pid
+	return func() {
+		// The leader may already be reaped while descendants still hold pipes.
+		if err := syscall.Kill(group, syscall.SIGTERM); err == syscall.ESRCH {
+			return
+		}
+		timer := time.NewTimer(250 * time.Millisecond)
+		defer timer.Stop()
+		tick := time.NewTicker(10 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-tick.C:
+				if syscall.Kill(group, 0) == syscall.ESRCH {
+					return
+				}
+			case <-timer.C:
+				if err := syscall.Kill(group, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
+					logf("terminate process group: %v", err)
+				}
+				return
+			}
+		}
+	}, nil
 }

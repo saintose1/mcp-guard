@@ -5,11 +5,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/saintose1/mcp-guard/internal/filetxn"
 	"github.com/saintose1/mcp-guard/internal/security/pinning"
 )
 
@@ -34,13 +36,15 @@ type ResolveApprovalPayload struct {
 
 // PinMutationPayload is sent to POST /api/pins/approve, /revoke, or /reset.
 type PinMutationPayload struct {
-	Server string `json:"server"`
-	Tool   string `json:"tool"`
+	Server              string `json:"server"`
+	Tool                string `json:"tool"`
+	ExpectedPendingHash string `json:"expected_pending_hash,omitempty"`
+	ExpectedRevision    uint64 `json:"expected_revision,omitempty"`
 }
 
 // PinSyncPayload is sent to POST /api/pins/sync by child wrap/demo instances.
 type PinSyncPayload struct {
-	Pins []pinning.PinRecord `json:"pins,omitempty"`
+	Pins []pinning.PinRecord `json:"pins"`
 }
 
 // ScanRequest is sent to POST /api/scan.
@@ -94,16 +98,47 @@ type TelemetryResponse struct {
 	Summary   TelemetrySummary    `json:"summary"`
 }
 
-// LoadOrCreateToken reads an existing local Hub auth token or generates a new 256-bit
-// random hex token stored with 0600 permissions.
+// IsValidTokenFormat reports whether tok is a strictly valid hex/URL-safe token
+// of sufficient entropy (>= 32 chars, no HTML/control/whitespace characters) (MG-040).
+func IsValidTokenFormat(tok string) bool {
+	if len(tok) < 32 || len(tok) > 256 {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		isSafe := isHex || (c >= 'g' && c <= 'z') || (c >= 'G' && c <= 'Z') || c == '-' || c == '_'
+		if !isSafe {
+			return false
+		}
+	}
+	return true
+}
+
+// LoadOrCreateToken reads an existing local Hub auth token or atomically generates a
+// new 256-bit random hex token under a cross-process file lock so concurrent starters
+// always agree on the exact same token (MG-040).
 func LoadOrCreateToken(tokenPath string) (string, error) {
 	if tokenPath == "" {
 		return generateToken()
 	}
+	if err := os.MkdirAll(filepath.Dir(tokenPath), 0o700); err != nil {
+		return "", fmt.Errorf("create hub token directory: %w", err)
+	}
+
+	lock, err := filetxn.Lock(tokenPath)
+	if err != nil {
+		return "", fmt.Errorf("lock hub token: %w", err)
+	}
+	defer lock.Close()
+
 	if raw, err := os.ReadFile(tokenPath); err == nil {
 		tok := strings.TrimSpace(string(raw))
-		if len(tok) >= 32 {
+		if IsValidTokenFormat(tok) {
 			return tok, nil
+		}
+		if len(tok) > 0 {
+			return "", fmt.Errorf("hub token file %q has invalid token format", tokenPath)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", fmt.Errorf("read hub token: %w", err)
@@ -113,26 +148,12 @@ func LoadOrCreateToken(tokenPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(filepath.Dir(tokenPath), 0o700); err != nil {
-		return "", fmt.Errorf("create hub token directory: %w", err)
+	if err := filetxn.Write(tokenPath, func(w io.Writer) error {
+		_, werr := io.WriteString(w, tok+"\n")
+		return werr
+	}); err != nil {
+		return "", fmt.Errorf("write hub token: %w", err)
 	}
-	// Use O_CREATE|O_EXCL first to avoid clobbering a token concurrently created by another instance.
-	f, err := os.OpenFile(tokenPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			if raw, rerr := os.ReadFile(tokenPath); rerr == nil {
-				if existing := strings.TrimSpace(string(raw)); len(existing) >= 32 {
-					return existing, nil
-				}
-			}
-		}
-		if werr := os.WriteFile(tokenPath, []byte(tok+"\n"), 0o600); werr != nil {
-			return "", fmt.Errorf("write hub token: %w", werr)
-		}
-		return tok, nil
-	}
-	_, _ = f.WriteString(tok + "\n")
-	_ = f.Close()
 	return tok, nil
 }
 

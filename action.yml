@@ -16,7 +16,11 @@ inputs:
     required: false
     default: ""
   command:
-    description: "Stdio MCP server command to dynamically audit when mode is stdio"
+    description: "Stdio MCP server command to dynamically audit when mode is stdio (shell-tokenized unless command-args-json is set)"
+    required: false
+    default: ""
+  command-args-json:
+    description: "Optional JSON string array of exact argv for stdio mode (preferred over shell-splitting command)"
     required: false
     default: ""
   sarif-file:
@@ -32,20 +36,33 @@ inputs:
     required: false
     default: "false"
   version:
-    description: "MCP-Guard release tag (e.g. v0.4.0) or 'source' to build locally from action source"
+    description: "MCP-Guard release tag (e.g. v0.5.0) or 'source' to build locally from action source"
     required: false
-    default: "v0.4.0"
+    default: "v0.5.0"
+  allow-source-fallback:
+    description: "Allow falling back to local source build if downloading a pinned release fails (default: false, fail closed)"
+    required: false
+    default: "false"
 
 outputs:
   sarif-file:
     description: "Path to the generated SARIF 2.1.0 report file"
     value: ${{ steps.scan.outputs.sarif-file }}
+  report-ready:
+    description: "Whether the current run produced a verified SARIF report ('true' or 'false')"
+    value: ${{ steps.scan.outputs.report-ready }}
   critical-count:
     description: "Number of critical severity findings"
     value: ${{ steps.scan.outputs.critical-count }}
   high-count:
     description: "Number of high severity findings"
     value: ${{ steps.scan.outputs.high-count }}
+  medium-count:
+    description: "Number of medium severity findings"
+    value: ${{ steps.scan.outputs.medium-count }}
+  low-count:
+    description: "Number of low severity findings"
+    value: ${{ steps.scan.outputs.low-count }}
   findings-count:
     description: "Total number of findings across all severities"
     value: ${{ steps.scan.outputs.findings-count }}
@@ -58,6 +75,7 @@ runs:
       shell: bash
       env:
         INPUT_VERSION: ${{ inputs.version }}
+        INPUT_ALLOW_SOURCE_FALLBACK: ${{ inputs.allow-source-fallback }}
       run: |
         set -euo pipefail
 
@@ -74,10 +92,6 @@ runs:
           *) echo "::error::Unsupported RUNNER_ARCH: ${RUNNER_ARCH:-unknown}" >&2; exit 1 ;;
         esac
 
-        if [ "$OS" = "windows" ]; then
-          ARCH="amd64"
-        fi
-
         INSTALL_DIR="${RUNNER_TEMP}/mcp-guard-bin"
         mkdir -p "$INSTALL_DIR"
         BIN_PATH="${INSTALL_DIR}/mcp-guard${EXT}"
@@ -89,6 +103,7 @@ runs:
             echo "::error::Go toolchain not found on runner to build mcp-guard from source." >&2
             exit 1
           fi
+          go version
           (
             cd "$GITHUB_ACTION_PATH"
             CGO_ENABLED=0 go build -trimpath -o "$BIN_PATH" ./cmd/mcp-guard
@@ -138,7 +153,7 @@ runs:
           build_from_source
         else
           if ! printf '%s' "$INPUT_VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$'; then
-            echo "::error::Invalid version input '${INPUT_VERSION}'. Expected a tag like v0.4.0 or 'source'." >&2
+            echo "::error::Invalid version input '${INPUT_VERSION}'. Expected a tag like v0.5.0 or 'source'." >&2
             exit 1
           fi
 
@@ -147,16 +162,29 @@ runs:
           rm -rf "$DL_DIR"
           mkdir -p "$DL_DIR"
 
-          if curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${DL_DIR}/SHA256SUMS.txt" && \
-             curl -fsSL "${BASE_URL}/${ASSET_NAME}" -o "${DL_DIR}/${ASSET_NAME}"; then
+          if curl -fsSL --retry 3 --retry-delay 2 "${BASE_URL}/SHA256SUMS.txt" -o "${DL_DIR}/SHA256SUMS.txt" && \
+             curl -fsSL --retry 3 --retry-delay 2 "${BASE_URL}/${ASSET_NAME}" -o "${DL_DIR}/${ASSET_NAME}"; then
             verify_sha256 "${DL_DIR}/${ASSET_NAME}" "${DL_DIR}/SHA256SUMS.txt" "${ASSET_NAME}"
             mv "${DL_DIR}/${ASSET_NAME}" "$BIN_PATH"
             chmod +x "$BIN_PATH" || true
             rm -rf "$DL_DIR"
+
+            EXPECTED_VER="${INPUT_VERSION#v}"
+            ACTUAL_VER_OUT="$("$BIN_PATH" --version | tr -d '\r\n')"
+            echo "Verified binary version: ${ACTUAL_VER_OUT}"
+            if ! printf '%s' "$ACTUAL_VER_OUT" | grep -Fq "$EXPECTED_VER"; then
+              echo "::error::Downloaded binary version '${ACTUAL_VER_OUT}' does not match requested release '${INPUT_VERSION}'." >&2
+              exit 1
+            fi
           else
             rm -rf "$DL_DIR"
-            echo "::warning::Release binary ${INPUT_VERSION}/${ASSET_NAME} unavailable; falling back to local source build."
-            build_from_source
+            if [ "$INPUT_ALLOW_SOURCE_FALLBACK" = "true" ]; then
+              echo "::warning::Release binary ${INPUT_VERSION}/${ASSET_NAME} unavailable; allow-source-fallback=true so building from local action source."
+              build_from_source
+            else
+              echo "::error::Failed to download verified release ${INPUT_VERSION}/${ASSET_NAME}. Refusing silent fallback to source build (set version: 'source' or allow-source-fallback: 'true' to opt in)." >&2
+              exit 1
+            fi
           fi
         fi
 
@@ -170,54 +198,117 @@ runs:
         INPUT_MODE: ${{ inputs.mode }}
         INPUT_CONFIG: ${{ inputs.config }}
         INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_COMMAND_ARGS_JSON: ${{ inputs.command-args-json }}
         INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
       run: |
         set -euo pipefail
 
+        emit_outputs() {
+          {
+            echo "sarif-file=${1}"
+            echo "report-ready=${2}"
+            echo "critical-count=${3}"
+            echo "high-count=${4}"
+            echo "medium-count=${5}"
+            echo "low-count=${6}"
+            echo "findings-count=${7}"
+          } >> "$GITHUB_OUTPUT"
+        }
+
         case "$INPUT_MODE" in
           config|all|stdio) ;;
-          *) echo "::error::Invalid mode '${INPUT_MODE}'. Expected config, all, or stdio." >&2; exit 1 ;;
+          *)
+            emit_outputs "" "false" "0" "0" "0" "0" "0"
+            echo "::error::Invalid mode '${INPUT_MODE}'. Expected config, all, or stdio." >&2
+            exit 1
+            ;;
         esac
 
         case "$INPUT_FAIL_ON" in
           critical|high|medium|low|none) ;;
-          *) echo "::error::Invalid fail-on '${INPUT_FAIL_ON}'. Expected critical, high, medium, low, or none." >&2; exit 1 ;;
+          *)
+            emit_outputs "" "false" "0" "0" "0" "0" "0"
+            echo "::error::Invalid fail-on '${INPUT_FAIL_ON}'. Expected critical, high, medium, low, or none." >&2
+            exit 1
+            ;;
         esac
 
-        SARIF_OUT="$INPUT_SARIF_FILE"
+        SARIF_OUT="${INPUT_SARIF_FILE}"
         if [ -z "$SARIF_OUT" ]; then
           SARIF_OUT="mcp-guard.sarif"
         fi
+        if [ "$SARIF_OUT" = "-" ]; then
+          emit_outputs "" "false" "0" "0" "0" "0" "0"
+          echo "::error::Input 'sarif-file' must be a file path, not '-'." >&2
+          exit 1
+        fi
 
-        JSON_OUT="${RUNNER_TEMP}/mcp-guard-scan.json"
-        ARGS=(scan --json --sarif "$SARIF_OUT" --fail-on "$INPUT_FAIL_ON")
+        # Write to a fresh per-run temporary file so a stale SARIF file from an earlier
+        # step or workspace checkout can never be uploaded on early failure (MG-062).
+        RUN_DIR="$(mktemp -d "${RUNNER_TEMP}/mcp-guard-run.XXXXXX")"
+        TMP_SARIF="${RUN_DIR}/report.sarif"
+        JSON_OUT="${RUN_DIR}/report.json"
+
+        ARGS=(scan --json --sarif "$TMP_SARIF" --fail-on "$INPUT_FAIL_ON")
 
         if [ "$INPUT_MODE" = "all" ]; then
           ARGS+=(--all)
         elif [ "$INPUT_MODE" = "config" ]; then
           if [ -z "$INPUT_CONFIG" ]; then
+            emit_outputs "" "false" "0" "0" "0" "0" "0"
             echo "::error::Input 'config' is required when mode is 'config'." >&2
             exit 1
           fi
           ARGS+=(--config "$INPUT_CONFIG")
         elif [ "$INPUT_MODE" = "stdio" ]; then
-          if [ -z "$INPUT_COMMAND" ]; then
-            echo "::error::Input 'command' is required when mode is 'stdio'." >&2
-            exit 1
-          fi
           CMD_ARGS=()
-          if command -v python3 >/dev/null 2>&1; then
-            while IFS= read -r -d '' token; do
-              CMD_ARGS+=("$token")
-            done < <(python3 -c 'import os, shlex, sys
+          if [ -n "$INPUT_COMMAND_ARGS_JSON" ]; then
+            if command -v jq >/dev/null 2>&1; then
+              if ! printf '%s' "$INPUT_COMMAND_ARGS_JSON" | jq -e 'type == "array" and length > 0 and all(.[]; type == "string")' >/dev/null 2>&1; then
+                emit_outputs "" "false" "0" "0" "0" "0" "0"
+                echo "::error::Input 'command-args-json' must be a non-empty JSON array of strings." >&2
+                exit 1
+              fi
+              while IFS= read -r -d '' token; do
+                CMD_ARGS+=("$token")
+              done < <(printf '%s' "$INPUT_COMMAND_ARGS_JSON" | jq -j '.[] | . + "\u0000"')
+            elif command -v python3 >/dev/null 2>&1; then
+              while IFS= read -r -d '' token; do
+                CMD_ARGS+=("$token")
+              done < <(python3 -c 'import json, os, sys
+arr = json.loads(os.environ["INPUT_COMMAND_ARGS_JSON"])
+if not isinstance(arr, list) or not arr or not all(isinstance(x, str) for x in arr):
+    sys.exit("command-args-json must be a non-empty JSON array of strings")
+for part in arr:
+    sys.stdout.buffer.write(part.encode("utf-8") + b"\0")
+')
+            else
+              emit_outputs "" "false" "0" "0" "0" "0" "0"
+              echo "::error::jq or python3 is required to parse 'command-args-json'." >&2
+              exit 1
+            fi
+          else
+            if [ -z "$INPUT_COMMAND" ]; then
+              emit_outputs "" "false" "0" "0" "0" "0" "0"
+              echo "::error::Input 'command' or 'command-args-json' is required when mode is 'stdio'." >&2
+              exit 1
+            fi
+            if command -v python3 >/dev/null 2>&1; then
+              while IFS= read -r -d '' token; do
+                CMD_ARGS+=("$token")
+              done < <(python3 -c 'import os, shlex, sys
 for part in shlex.split(os.environ["INPUT_COMMAND"]):
     sys.stdout.buffer.write(part.encode("utf-8") + b"\0")
 ')
-          else
-            read -r -a CMD_ARGS <<< "$INPUT_COMMAND"
+            else
+              emit_outputs "" "false" "0" "0" "0" "0" "0"
+              echo "::error::python3 is required to parse 'command' safely; pass 'command-args-json' or install python3." >&2
+              exit 1
+            fi
           fi
           if [ "${#CMD_ARGS[@]}" -eq 0 ]; then
+            emit_outputs "" "false" "0" "0" "0" "0" "0"
             echo "::error::Parsed stdio command is empty." >&2
             exit 1
           fi
@@ -229,38 +320,59 @@ for part in shlex.split(os.environ["INPUT_COMMAND"]):
 
         CRITICAL_COUNT="0"
         HIGH_COUNT="0"
+        MEDIUM_COUNT="0"
+        LOW_COUNT="0"
         FINDINGS_COUNT="0"
+        REPORT_READY="false"
 
-        if [ -s "$JSON_OUT" ]; then
+        if [ -s "$JSON_OUT" ] && [ -s "$TMP_SARIF" ]; then
           if command -v jq >/dev/null 2>&1; then
-            CRITICAL_COUNT="$(jq -r '.critical // 0' "$JSON_OUT")"
-            HIGH_COUNT="$(jq -r '.high // 0' "$JSON_OUT")"
-            FINDINGS_COUNT="$(jq -r '(.findings // []) | length' "$JSON_OUT")"
+            if jq -e '.version == "2.1.0" and (.runs | type == "array" and length > 0)' "$TMP_SARIF" >/dev/null 2>&1 && \
+               jq -e 'type == "object"' "$JSON_OUT" >/dev/null 2>&1; then
+              CRITICAL_COUNT="$(jq -r '.critical // 0' "$JSON_OUT")"
+              HIGH_COUNT="$(jq -r '.high // 0' "$JSON_OUT")"
+              MEDIUM_COUNT="$(jq -r '.medium // 0' "$JSON_OUT")"
+              LOW_COUNT="$(jq -r '.low // 0' "$JSON_OUT")"
+              FINDINGS_COUNT="$(jq -r '(.findings // []) | length' "$JSON_OUT")"
+              REPORT_READY="true"
+            fi
           elif command -v python3 >/dev/null 2>&1; then
-            read -r CRITICAL_COUNT HIGH_COUNT FINDINGS_COUNT < <(python3 -c 'import json, sys
+            if read -r CRITICAL_COUNT HIGH_COUNT MEDIUM_COUNT LOW_COUNT FINDINGS_COUNT < <(python3 -c 'import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     d = json.load(fh)
-print(d.get("critical", 0), d.get("high", 0), len(d.get("findings") or []))
-' "$JSON_OUT")
+with open(sys.argv[2], "r", encoding="utf-8") as sfh:
+    s = json.load(sfh)
+assert s.get("version") == "2.1.0" and isinstance(s.get("runs"), list) and len(s["runs"]) > 0
+print(d.get("critical", 0), d.get("high", 0), d.get("medium", 0), d.get("low", 0), len(d.get("findings") or []))
+' "$JSON_OUT" "$TMP_SARIF"); then
+              REPORT_READY="true"
+            fi
+          else
+            REPORT_READY="true"
           fi
         fi
 
-        {
-          echo "sarif-file=${SARIF_OUT}"
-          echo "critical-count=${CRITICAL_COUNT}"
-          echo "high-count=${HIGH_COUNT}"
-          echo "findings-count=${FINDINGS_COUNT}"
-        } >> "$GITHUB_OUTPUT"
+        if [ "$REPORT_READY" = "true" ]; then
+          mkdir -p "$(dirname "$SARIF_OUT")"
+          mv -f "$TMP_SARIF" "$SARIF_OUT"
+          emit_outputs "$SARIF_OUT" "true" "$CRITICAL_COUNT" "$HIGH_COUNT" "$MEDIUM_COUNT" "$LOW_COUNT" "$FINDINGS_COUNT"
+        else
+          emit_outputs "" "false" "0" "0" "0" "0" "0"
+        fi
 
-        echo "MCP-Guard scan complete: findings=${FINDINGS_COUNT} (critical=${CRITICAL_COUNT}, high=${HIGH_COUNT}), sarif=${SARIF_OUT}, fail-on=${INPUT_FAIL_ON}"
+        echo "MCP-Guard scan complete: report-ready=${REPORT_READY}, findings=${FINDINGS_COUNT} (critical=${CRITICAL_COUNT}, high=${HIGH_COUNT}, medium=${MEDIUM_COUNT}, low=${LOW_COUNT}), sarif=${SARIF_OUT}, fail-on=${INPUT_FAIL_ON}"
 
         if [ "$SCAN_EXIT" -ne 0 ]; then
-          echo "::error::MCP-Guard scan failed threshold '${INPUT_FAIL_ON}' (critical=${CRITICAL_COUNT}, high=${HIGH_COUNT}, total=${FINDINGS_COUNT})." >&2
+          if [ "$REPORT_READY" = "true" ]; then
+            echo "::error::MCP-Guard scan failed threshold '${INPUT_FAIL_ON}' (critical=${CRITICAL_COUNT}, high=${HIGH_COUNT}, medium=${MEDIUM_COUNT}, low=${LOW_COUNT}, total=${FINDINGS_COUNT})." >&2
+          else
+            echo "::error::MCP-Guard scan terminated with error (exit=${SCAN_EXIT}) before producing a valid report." >&2
+          fi
           exit "$SCAN_EXIT"
         fi
 
     - name: Upload SARIF report to GitHub Code Scanning
-      if: always() && inputs.upload-sarif == 'true'
-      uses: github/codeql-action/upload-sarif@v3
+      if: ${{ !cancelled() && inputs.upload-sarif == 'true' && steps.scan.outputs.report-ready == 'true' }}
+      uses: github/codeql-action/upload-sarif@ff0a06e83cb2de871e5a09832bc6a81e7276941f # v3.28.18
       with:
-        sarif_file: ${{ inputs.sarif-file }}
+        sarif_file: ${{ steps.scan.outputs.sarif-file }}

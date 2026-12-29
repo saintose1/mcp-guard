@@ -1,6 +1,9 @@
 package notify
 
 import (
+	"context"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"testing"
@@ -130,5 +133,92 @@ func TestDispatcherFiltersFormattingDebounceAndMute(t *testing.T) {
 	}
 	if capB.count() != beforeMute {
 		t.Fatalf("backend should not have been called while muted")
+	}
+}
+
+func TestNotifyHelperSubprocess(t *testing.T) {
+	switch os.Getenv("MCP_GUARD_NOTIFY_HELPER") {
+	case "ok":
+		os.Exit(0)
+	case "fail":
+		os.Exit(2)
+	}
+}
+
+func TestHelperRunnerReapsSuccessAndFailure(t *testing.T) {
+	// MG-060: verify short-lived helper commands are executed with timeout and reaped cleanly.
+	runner := newHelperRunner(5*time.Second, 8)
+	for _, mode := range []string{"ok", "fail"} {
+		m := mode
+		if err := runner.Enqueue(func(ctx context.Context) *exec.Cmd {
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestNotifyHelperSubprocess$")
+			cmd.Env = append(os.Environ(), "MCP_GUARD_NOTIFY_HELPER="+m)
+			return cmd
+		}); err != nil {
+			t.Fatalf("Enqueue(%s) failed: %v", m, err)
+		}
+	}
+	runner.WaitIdle()
+	runner.mu.Lock()
+	defer runner.mu.Unlock()
+	if runner.completed != 2 || runner.failed != 1 {
+		t.Fatalf("expected completed=2 failed=1, got completed=%d failed=%d", runner.completed, runner.failed)
+	}
+}
+
+type failingBackend struct {
+	fail bool
+	sent int
+}
+
+func (f *failingBackend) Send(_ Notification) error {
+	if f.fail {
+		return os.ErrPermission
+	}
+	f.sent++
+	return nil
+}
+
+func TestDebounceBoundedMapFailureRetryAndExpiresAt(t *testing.T) {
+	// MG-100: delivery error must NOT suppress subsequent retry, ExpiresAt drives countdown, map stays bounded.
+	fb := &failingBackend{fail: true}
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	d := NewDispatcher(Options{Backend: fb, DebounceWindow: 5 * time.Second})
+	d.nowFn = func() time.Time { return now }
+
+	ev := audit.Event{Server: "s", Tool: "t", Action: "RUG_PULL", Severity: "critical"}
+	if _, ok := d.HandleAuditEvent(ev); ok {
+		t.Fatalf("expected failed backend Send to report ok=false")
+	}
+	if d.DeliveryErrors() != 1 {
+		t.Fatalf("expected DeliveryErrors=1, got %d", d.DeliveryErrors())
+	}
+	// Retry immediately after backend recovers must succeed (not debounced by failed send!).
+	fb.fail = false
+	if _, ok := d.HandleAuditEvent(ev); !ok || fb.sent != 1 {
+		t.Fatalf("retry after failed Send was suppressed")
+	}
+
+	// ExpiresAt remaining time takes precedence over static TimeoutSeconds.
+	n := formatPendingApprovalAt(hitl.ApprovalRequest{
+		ID:             "req-exp",
+		Server:         "db",
+		Tool:           "drop",
+		TimeoutSeconds: 60,
+		ExpiresAt:      now.Add(14 * time.Second),
+	}, now)
+	if !strings.Contains(n.Message, "14s") {
+		t.Fatalf("expected remaining 14s from ExpiresAt, got %q", n.Message)
+	}
+
+	// High-cardinality unique keys remain strictly bounded <= maxDebounceEntries.
+	for i := 0; i < maxDebounceEntries+100; i++ {
+		d.HandlePendingApproval(hitl.ApprovalRequest{ID: strings.Repeat("k", 2) + string(rune(i+1000)), Server: "s", Tool: "t"})
+	}
+	d.mu.Lock()
+	mapLen := len(d.recent)
+	d.mu.Unlock()
+	if mapLen > maxDebounceEntries {
+		t.Fatalf("debounce map exceeded bound: %d > %d", mapLen, maxDebounceEntries)
 	}
 }

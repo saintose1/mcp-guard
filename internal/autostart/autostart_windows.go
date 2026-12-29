@@ -13,6 +13,8 @@ const (
 	keyQueryValue   = 0x0001
 	keySetValue     = 0x0002
 	regSZ           = 1
+	regExpandSZ     = 2
+	maxRunCmdLen    = 260
 	errFileNotFound = syscall.Errno(2)
 	runRegSubKey    = `Software\Microsoft\Windows\CurrentVersion\Run`
 )
@@ -27,19 +29,42 @@ var (
 	procRegCloseKey = advapi32.NewProc("RegCloseKey")
 )
 
-// GetStatus checks whether MCPGuard is registered in HKCU\...\Run (no admin needed).
+// GetStatus checks whether MCPGuard is registered in HKCU\...\Run and verifies
+// registry value type, non-empty command, length, and binary existence (MG-103).
 func GetStatus() (Status, error) {
 	st := Status{
 		Platform: "windows",
 		Location: `HKCU\` + runRegSubKey + `\` + AppName,
 	}
 
-	val, exists, err := queryRunValue(AppName)
+	val, valType, exists, err := queryRunValue(AppName)
 	if err != nil {
 		return st, err
 	}
-	st.Enabled = exists
+	st.Registered = exists
 	st.Command = val
+	if !exists {
+		return st, nil
+	}
+	if valType != regSZ && valType != regExpandSZ {
+		st.ValidationError = fmt.Sprintf("unexpected registry value type %d", valType)
+		return st, nil
+	}
+	if val == "" {
+		st.ValidationError = "empty autostart command"
+		return st, nil
+	}
+	if len(val) > maxRunCmdLen {
+		st.ValidationError = fmt.Sprintf("autostart command exceeds %d-character Run limit", maxRunCmdLen)
+		return st, nil
+	}
+	exePath := parseFirstExecutable(val)
+	if verr := validateTargetBinary(exePath); verr != nil {
+		st.ValidationError = verr.Error()
+		return st, nil
+	}
+	st.Valid = true
+	st.Enabled = true
 	return st, nil
 }
 
@@ -50,6 +75,9 @@ func Enable() (Status, error) {
 		return Status{}, err
 	}
 	cmdLine := FormatWindowsCommandLine(exe, args)
+	if len(cmdLine) > maxRunCmdLen {
+		return Status{}, fmt.Errorf("autostart command length %d exceeds Windows Run limit (%d)", len(cmdLine), maxRunCmdLen)
+	}
 	if err := setRunValue(AppName, cmdLine); err != nil {
 		return Status{}, err
 	}
@@ -64,43 +92,43 @@ func Disable() (Status, error) {
 	return GetStatus()
 }
 
-func queryRunValue(name string) (string, bool, error) {
+func queryRunValue(name string) (string, uint32, bool, error) {
 	subKey, err := syscall.UTF16PtrFromString(runRegSubKey)
 	if err != nil {
-		return "", false, err
+		return "", 0, false, err
 	}
 	var hKey uintptr
 	r, _, _ := procRegOpenKey.Call(hkeyCurrentUser, uintptr(unsafe.Pointer(subKey)), 0, keyQueryValue, uintptr(unsafe.Pointer(&hKey)))
 	if r != 0 {
 		if syscall.Errno(r) == errFileNotFound {
-			return "", false, nil
+			return "", 0, false, nil
 		}
-		return "", false, fmt.Errorf("RegOpenKeyExW failed: %w", syscall.Errno(r))
+		return "", 0, false, fmt.Errorf("RegOpenKeyExW failed: %w", syscall.Errno(r))
 	}
 	defer procRegCloseKey.Call(hKey)
 
 	valName, err := syscall.UTF16PtrFromString(name)
 	if err != nil {
-		return "", false, err
+		return "", 0, false, err
 	}
 	var valType uint32
 	var bufSize uint32
 	r, _, _ = procRegQueryVal.Call(hKey, uintptr(unsafe.Pointer(valName)), 0, uintptr(unsafe.Pointer(&valType)), 0, uintptr(unsafe.Pointer(&bufSize)))
 	if r != 0 {
 		if syscall.Errno(r) == errFileNotFound {
-			return "", false, nil
+			return "", 0, false, nil
 		}
-		return "", false, fmt.Errorf("RegQueryValueExW size query failed: %w", syscall.Errno(r))
+		return "", 0, false, fmt.Errorf("RegQueryValueExW size query failed: %w", syscall.Errno(r))
 	}
 	if bufSize == 0 {
-		return "", true, nil
+		return "", valType, true, nil
 	}
 	buf := make([]uint16, (bufSize+1)/2)
 	r, _, _ = procRegQueryVal.Call(hKey, uintptr(unsafe.Pointer(valName)), 0, uintptr(unsafe.Pointer(&valType)), uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&bufSize)))
 	if r != 0 {
-		return "", false, fmt.Errorf("RegQueryValueExW read failed: %w", syscall.Errno(r))
+		return "", valType, false, fmt.Errorf("RegQueryValueExW read failed: %w", syscall.Errno(r))
 	}
-	return syscall.UTF16ToString(buf), true, nil
+	return syscall.UTF16ToString(buf), valType, true, nil
 }
 
 func setRunValue(name, value string) error {

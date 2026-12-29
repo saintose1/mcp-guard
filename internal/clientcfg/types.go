@@ -39,29 +39,37 @@ type ServerInfo struct {
 	URL        string            `json:"url,omitempty"`         // remote URL if transport=="remote"
 	Env        map[string]string `json:"env,omitempty"`
 	Disabled   bool              `json:"disabled,omitempty"`
+	ConfigPath string            `json:"config_path,omitempty"` // exact source file provenance (MG-050)
+	Scope      string            `json:"scope,omitempty"`       // "global" | "project"
 }
 
 // HarnessServerSummary is the compact server view exposed by /api/harnesses and status.
 type HarnessServerSummary struct {
-	Name      string `json:"name"`
-	Transport string `json:"transport"`
-	Wrapped   bool   `json:"wrapped"`
-	URL       string `json:"url,omitempty"`
-	Command   string `json:"command,omitempty"`
+	Name       string `json:"name"`
+	Transport  string `json:"transport"`
+	Wrapped    bool   `json:"wrapped"`
+	URL        string `json:"url,omitempty"`
+	Command    string `json:"command,omitempty"`
+	ConfigPath string `json:"config_path,omitempty"`
+	Scope      string `json:"scope,omitempty"`
 }
 
 // HarnessStatus summarizes discovery and protection coverage for one AI harness.
 type HarnessStatus struct {
+	ConfigPaths      []string               `json:"config_paths,omitempty"`
 	ID               string                 `json:"id"`
 	Name             string                 `json:"name"`
 	Format           Format                 `json:"format"`
 	ConfigPath       string                 `json:"config_path"`
 	Installed        bool                   `json:"installed"`
+	ScannedSources   int                    `json:"scanned_sources"`
+	Errors           []string               `json:"errors,omitempty"`
 	TotalServers     int                    `json:"total_servers"`
 	WrappedServers   int                    `json:"wrapped_servers"`
 	UnwrappedServers int                    `json:"unwrapped_servers"`
 	RemoteServers    int                    `json:"remote_servers"`
 	ActiveInHub      bool                   `json:"active_in_hub"`
+	RecentlyObserved bool                   `json:"recently_observed,omitempty"`
 	Servers          []HarnessServerSummary `json:"servers"`
 	DetailedServers  []ServerInfo           `json:"-"`
 }

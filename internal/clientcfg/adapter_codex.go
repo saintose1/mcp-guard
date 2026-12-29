@@ -2,9 +2,13 @@ package clientcfg
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // tomlCodexAdapter handles OpenAI Codex Desktop & CLI `config.toml` files.
@@ -17,7 +21,6 @@ func (tomlCodexAdapter) Format() Format    { return FormatTOMLCodex }
 func (tomlCodexAdapter) BackupExt() string { return ".toml" }
 
 type tomlKVRange struct {
-	key        string
 	startLine  int
 	endLine    int // inclusive
 	indent     string
@@ -27,7 +30,8 @@ type tomlKVRange struct {
 
 type tomlSection struct {
 	headerLine int
-	endLine    int // exclusive
+	command    string
+	args       []string
 	serverName string
 	isEnv      bool
 	kvs        map[string]*tomlKVRange
@@ -40,7 +44,10 @@ func (tomlCodexAdapter) Inspect(raw []byte) ([]ServerInfo, error) {
 	}
 
 	lines := splitTOMLLines(string(raw))
-	sections := parseCodexMCPSections(lines)
+	sections, err := parseCodexMCPSections(lines)
+	if err != nil {
+		return nil, err
+	}
 
 	byServer := make(map[string]*ServerInfo)
 	order := make([]string, 0, len(sections))
@@ -80,16 +87,7 @@ func (tomlCodexAdapter) Inspect(raw []byte) ([]ServerInfo, error) {
 				srv.URL = u
 			}
 		}
-		if kv, ok := sec.kvs["command"]; ok {
-			if cmd, ok := parseTOMLString(kv.rawValue); ok {
-				srv.RawCommand = cmd
-			}
-		}
-		if kv, ok := sec.kvs["args"]; ok {
-			if arr, ok := parseTOMLStringArray(kv.rawValue); ok {
-				srv.RawArgs = arr
-			}
-		}
+		srv.RawCommand, srv.RawArgs = sec.command, sec.args
 		if kv, ok := sec.kvs["env"]; ok {
 			if inlineEnv := parseTOMLInlineStringTable(kv.rawValue); len(inlineEnv) > 0 {
 				if srv.Env == nil {
@@ -139,10 +137,12 @@ func (tomlCodexAdapter) Wrap(raw []byte, opts WrapOptions) ([]byte, *WrapResult,
 		return raw, res, nil
 	}
 
-	lineEnding := detectLineEnding(string(raw))
-	hadTrailingNewline := strings.HasSuffix(string(raw), "\n")
 	lines := splitTOMLLines(string(raw))
-	sections := parseCodexMCPSections(lines)
+	sections, err := parseCodexMCPSections(lines)
+	if err != nil {
+		return raw, res, err
+	}
+	expected := map[string]tomlCommand{}
 
 	guardBin := opts.GuardBinary
 	if guardBin == "" {
@@ -151,12 +151,6 @@ func (tomlCodexAdapter) Wrap(raw []byte, opts WrapOptions) ([]byte, *WrapResult,
 	// Always use forward slashes in TOML strings across all OSes to prevent Windows backslash escape issues.
 	guardBinTOML := strings.ReplaceAll(guardBin, `\`, "/")
 
-	// Collect edits from bottom to top so line indices never shift during application.
-	type lineEdit struct {
-		startLine   int
-		endLine     int // inclusive; if startLine > endLine, insert before startLine
-		replacement []string
-	}
 	var edits []lineEdit
 
 	// Sort sections deterministically for result reporting while collecting edits.
@@ -175,21 +169,9 @@ func (tomlCodexAdapter) Wrap(raw []byte, opts WrapOptions) ([]byte, *WrapResult,
 			continue
 		}
 
-		origCmd, ok := parseTOMLString(cmdKV.rawValue)
-		if !ok || strings.TrimSpace(origCmd) == "" {
-			res.SkippedServers = append(res.SkippedServers, name+" (unreadable command value)")
-			continue
-		}
-
-		var origArgs []string
+		origCmd, origArgs := sec.command, sec.args
 		argsKV, hasArgs := sec.kvs["args"]
-		if hasArgs {
-			if parsed, ok := parseTOMLStringArray(argsKV.rawValue); ok {
-				origArgs = parsed
-			}
-		}
-
-		if isAlreadyWrapped(origCmd, origArgs) {
+		if isAlreadyWrappedWithBinary(origCmd, origArgs, guardBin) {
 			res.SkippedServers = append(res.SkippedServers, name+" (already wrapped)")
 			continue
 		}
@@ -201,6 +183,7 @@ func (tomlCodexAdapter) Wrap(raw []byte, opts WrapOptions) ([]byte, *WrapResult,
 		}
 		newArgs := buildWrapArgs(name, tomlOpts, origCmd, origArgs)
 
+		expected[name] = tomlCommand{guardBinTOML, newArgs}
 		cmdLine := cmdKV.indent + "command = " + formatTOMLString(guardBinTOML)
 		if cmdKV.inlineComm != "" {
 			cmdLine += " " + cmdKV.inlineComm
@@ -241,25 +224,12 @@ func (tomlCodexAdapter) Wrap(raw []byte, opts WrapOptions) ([]byte, *WrapResult,
 		return raw, res, nil
 	}
 
-	// Apply edits from highest startLine down to lowest.
-	sort.Slice(edits, func(i, j int) bool {
-		return edits[i].startLine > edits[j].startLine
-	})
-
-	outLines := append([]string(nil), lines...)
-	for _, ed := range edits {
-		updated := make([]string, 0, len(outLines)-(ed.endLine-ed.startLine+1)+len(ed.replacement))
-		updated = append(updated, outLines[:ed.startLine]...)
-		updated = append(updated, ed.replacement...)
-		updated = append(updated, outLines[ed.endLine+1:]...)
-		outLines = updated
+	joined, err := applyTOMLEdits(raw, edits, expected)
+	if err != nil {
+		return raw, &WrapResult{Format: FormatTOMLCodex}, err
 	}
 
-	joined := strings.Join(outLines, lineEnding)
-	if hadTrailingNewline && !strings.HasSuffix(joined, "\n") {
-		joined += lineEnding
-	}
-	res.Diff = simpleLineDiff(strings.ReplaceAll(string(raw), "\r\n", "\n"), strings.ReplaceAll(joined, "\r\n", "\n"))
+	res.Diff = wrapSummary(res.WrappedServers)
 	return []byte(joined), res, nil
 }
 
@@ -268,16 +238,13 @@ func (tomlCodexAdapter) UnwrapInPlace(raw []byte) ([]byte, []string, bool, error
 		return raw, nil, false, nil
 	}
 
-	lineEnding := detectLineEnding(string(raw))
-	hadTrailingNewline := strings.HasSuffix(string(raw), "\n")
 	lines := splitTOMLLines(string(raw))
-	sections := parseCodexMCPSections(lines)
-
-	type lineEdit struct {
-		startLine   int
-		endLine     int
-		replacement []string
+	sections, err := parseCodexMCPSections(lines)
+	if err != nil {
+		return raw, nil, false, err
 	}
+	expected := map[string]tomlCommand{}
+
 	var edits []lineEdit
 	var unwrapped []string
 
@@ -290,19 +257,15 @@ func (tomlCodexAdapter) UnwrapInPlace(raw []byte) ([]byte, []string, bool, error
 		if !hasCmd || !hasArgs {
 			continue
 		}
-		cmdVal, ok := parseTOMLString(cmdKV.rawValue)
-		if !ok {
+		if !isAlreadyWrapped(sec.command, sec.args) {
 			continue
 		}
-		argsVal, ok := parseTOMLStringArray(argsKV.rawValue)
-		if !ok || !isAlreadyWrapped(cmdVal, argsVal) {
-			continue
-		}
-		origCmd, origArgs, ok := extractWrappedTarget(argsVal)
+		origCmd, origArgs, ok := extractWrappedTarget(sec.args)
 		if !ok {
 			continue
 		}
 
+		expected[sec.serverName] = tomlCommand{origCmd, origArgs}
 		cmdLine := cmdKV.indent + "command = " + formatTOMLString(origCmd)
 		if cmdKV.inlineComm != "" {
 			cmdLine += " " + cmdKV.inlineComm
@@ -322,33 +285,54 @@ func (tomlCodexAdapter) UnwrapInPlace(raw []byte) ([]byte, []string, bool, error
 	}
 
 	sort.Strings(unwrapped)
-	sort.Slice(edits, func(i, j int) bool {
-		return edits[i].startLine > edits[j].startLine
-	})
-
-	outLines := append([]string(nil), lines...)
-	for _, ed := range edits {
-		updated := make([]string, 0, len(outLines)-(ed.endLine-ed.startLine+1)+len(ed.replacement))
-		updated = append(updated, outLines[:ed.startLine]...)
-		updated = append(updated, ed.replacement...)
-		updated = append(updated, outLines[ed.endLine+1:]...)
-		outLines = updated
+	joined, err := applyTOMLEdits(raw, edits, expected)
+	if err != nil {
+		return raw, nil, false, err
 	}
 
-	joined := strings.Join(outLines, lineEnding)
-	if hadTrailingNewline && !strings.HasSuffix(joined, "\n") {
-		joined += lineEnding
-	}
 	return []byte(joined), unwrapped, true, nil
 }
 
 // --- Lossless TOML Section & Value Helpers ---
 
-func detectLineEnding(s string) string {
-	if strings.Contains(s, "\r\n") {
-		return "\r\n"
+type lineEdit struct {
+	startLine, endLine int
+	replacement        []string
+}
+
+// Copy untouched lines byte-for-byte, including UTF-8 BOM, mixed line endings, and blank lines (MG-087).
+func applyTOMLEdits(raw []byte, edits []lineEdit, expected map[string]tomlCommand) (string, error) {
+	bom := ""
+	body := string(raw)
+	if strings.HasPrefix(body, "\xEF\xBB\xBF") {
+		bom = "\xEF\xBB\xBF"
+		body = body[len(bom):]
 	}
-	return "\n"
+	lines := strings.SplitAfter(body, "\n")
+	sort.Slice(edits, func(i, j int) bool { return edits[i].startLine < edits[j].startLine })
+	var out strings.Builder
+	out.WriteString(bom)
+	next := 0
+	for _, e := range edits {
+		for _, line := range lines[next:e.startLine] {
+			out.WriteString(line)
+		}
+		last := lines[e.endLine]
+		sep := "\n"
+		if strings.HasSuffix(last, "\r\n") || !strings.HasSuffix(last, "\n") && e.startLine > 0 && strings.HasSuffix(lines[e.startLine-1], "\r\n") {
+			sep = "\r\n"
+		}
+		out.WriteString(strings.Join(e.replacement, sep))
+		if strings.HasSuffix(last, "\n") {
+			out.WriteString(sep)
+		}
+		next = e.endLine + 1
+	}
+	for _, line := range lines[next:] {
+		out.WriteString(line)
+	}
+	result := out.String()
+	return result, verifyTOML(result, expected)
 }
 
 func splitTOMLLines(s string) []string {
@@ -361,185 +345,219 @@ func splitTOMLLines(s string) []string {
 	return strings.Split(norm, "\n")
 }
 
-func parseCodexMCPSections(lines []string) []*tomlSection {
-	var sections []*tomlSection
-	var current *tomlSection
-
-	closeCurrent := func(endIdx int) {
-		if current != nil {
-			current.endLine = endIdx
-			parseSectionKVs(lines, current)
-			sections = append(sections, current)
-			current = nil
-		}
-	}
-
-	for i, rawLine := range lines {
-		code, _ := splitTOMLComment(rawLine)
-		trimmed := strings.TrimSpace(code)
-		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") && !strings.HasPrefix(trimmed, "[[") {
-			closeCurrent(i)
-			inner := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
-			parts := splitTOMLHeaderPath(inner)
-			if len(parts) == 2 && parts[0] == "mcp_servers" && parts[1] != "" {
-				current = &tomlSection{
-					headerLine: i,
-					serverName: parts[1],
-					isEnv:      false,
-					kvs:        make(map[string]*tomlKVRange),
-				}
-			} else if len(parts) == 3 && parts[0] == "mcp_servers" && parts[1] != "" && parts[2] == "env" {
-				current = &tomlSection{
-					headerLine: i,
-					serverName: parts[1],
-					isEnv:      true,
-					kvs:        make(map[string]*tomlKVRange),
-				}
-			}
-		}
-	}
-	closeCurrent(len(lines))
-	return sections
+type tomlCommand struct {
+	command string
+	args    []string
 }
 
-func parseSectionKVs(lines []string, sec *tomlSection) {
-	for i := sec.headerLine + 1; i < sec.endLine; i++ {
-		rawLine := lines[i]
-		code, comm := splitTOMLComment(rawLine)
-		trimmed := strings.TrimSpace(code)
-		if trimmed == "" {
-			continue
-		}
-
-		eqIdx := findUnquotedByte(code, '=')
-		if eqIdx < 0 {
-			continue
-		}
-		keyRaw := strings.TrimSpace(code[:eqIdx])
-		key := unquoteTOMLKey(keyRaw)
-		if key == "" {
-			continue
-		}
-
-		indent := leadingWhitespace(rawLine)
-		valPart := strings.TrimSpace(code[eqIdx+1:])
-		endLine := i
-		inlineComm := comm
-
-		// Support multi-line arrays (`args = [\n  ...\n]`) and multi-line inline tables.
-		if strings.HasPrefix(valPart, "[") && bracketBalance(valPart) > 0 {
-			var combined strings.Builder
-			combined.WriteString(valPart)
-			bal := bracketBalance(valPart)
-			for endLine+1 < sec.endLine && bal > 0 {
-				endLine++
-				nextCode, nextComm := splitTOMLComment(lines[endLine])
-				combined.WriteByte('\n')
-				combined.WriteString(nextCode)
-				bal += bracketBalance(nextCode)
-				if bal <= 0 {
-					inlineComm = nextComm
-				}
-			}
-			valPart = strings.TrimSpace(combined.String())
-		}
-
-		sec.kvs[key] = &tomlKVRange{
-			key:        key,
-			startLine:  i,
-			endLine:    endLine,
-			indent:     indent,
-			rawValue:   valPart,
-			inlineComm: strings.TrimSpace(inlineComm),
-		}
-		i = endLine
+// Generated literals use the JSON-compatible subset of TOML. Decode them
+// independently and compare every argument with the intended command.
+func verifyTOML(doc string, want map[string]tomlCommand) error {
+	sections, err := parseCodexMCPSections(splitTOMLLines(doc))
+	if err != nil {
+		return err
 	}
+	for _, sec := range sections {
+		exp, ok := want[sec.serverName]
+		if !ok || sec.isEnv {
+			continue
+		}
+		c, a := sec.kvs["command"], sec.kvs["args"]
+		var cmd string
+		var args []string
+		if c == nil || a == nil || json.Unmarshal([]byte(c.rawValue), &cmd) != nil || json.Unmarshal([]byte(a.rawValue), &args) != nil || cmd != exp.command || !slices.Equal(args, exp.args) {
+			return fmt.Errorf("invalid rewritten command at line %d", sec.headerLine+1)
+		}
+		delete(want, sec.serverName)
+	}
+	if len(want) != 0 {
+		return fmt.Errorf("missing rewritten TOML section")
+	}
+	return nil
+}
+
+// Consume whole logical statements so headers in strings and arrays are inert.
+func tomlStatement(lines []string, start int) (code, comment string, end int, err error) {
+	var out strings.Builder
+	var quote byte
+	multi := false
+	depth := 0
+	for n := start; n < len(lines); n++ {
+		line := lines[n]
+		comment = ""
+		for i := 0; i < len(line); i++ {
+			c := line[i]
+			if quote != 0 {
+				if quote == '"' && c == '\\' {
+					i++
+					continue
+				}
+				if c == quote {
+					if !multi {
+						quote = 0
+						continue
+					}
+					j := i + 1
+					for j < len(line) && line[j] == quote {
+						j++
+					}
+					if j-i >= 3 {
+						quote = 0
+						multi = false
+					}
+					i = j - 1
+				}
+				continue
+			}
+			switch c {
+			case '#':
+				comment = line[i:]
+				line = line[:i]
+			case '"', '\'':
+				quote = c
+				multi = i+2 < len(line) && line[i+1] == c && line[i+2] == c
+				if multi {
+					i += 2
+				}
+			case '[':
+				depth++
+			case ']':
+				depth--
+			}
+		}
+		out.WriteString(line)
+		if quote == 0 && depth == 0 {
+			return out.String(), comment, n, nil
+		}
+		if depth < 0 || quote != 0 && !multi {
+			break
+		}
+		out.WriteByte('\n')
+	}
+	return "", "", start, fmt.Errorf("incomplete TOML statement at line %d", start+1)
+}
+
+func parseCodexMCPSections(lines []string) ([]*tomlSection, error) {
+	var sections []*tomlSection
+	var sec *tomlSection
+	seen := map[[2]string]bool{}
+	for i := 0; i < len(lines); {
+		start := i
+		code, comm, end, err := tomlStatement(lines, start)
+		if err != nil {
+			return nil, err
+		}
+		i = end + 1
+		s := strings.TrimSpace(code)
+		if s == "" {
+			continue
+		}
+		invalid := fmt.Errorf("unsupported or invalid TOML at line %d", start+1)
+		if strings.HasPrefix(s, "[") {
+			sec = nil
+			if !strings.HasSuffix(s, "]") || end != start {
+				return nil, invalid
+			}
+			if strings.HasPrefix(s, "[[") {
+				if !strings.HasSuffix(s, "]]") {
+					return nil, invalid
+				}
+				continue
+			}
+			parts := splitTOMLHeaderPath(s[1 : len(s)-1])
+			if parts == nil {
+				return nil, invalid
+			}
+			if len(parts) < 2 || parts[0] != "mcp_servers" {
+				continue
+			}
+			env := len(parts) == 3 && parts[2] == "env"
+			if !env && len(parts) != 2 {
+				continue
+			}
+			id := [2]string{parts[1], ""}
+			if env {
+				id[1] = "env"
+			}
+			if parts[1] == "" || seen[id] {
+				return nil, invalid
+			}
+			seen[id] = true
+			sec = &tomlSection{headerLine: start, serverName: parts[1], isEnv: env, kvs: make(map[string]*tomlKVRange)}
+			sections = append(sections, sec)
+			continue
+		}
+		if sec == nil {
+			continue
+		}
+		eq := findUnquotedByte(code, '=')
+		if eq < 1 {
+			return nil, invalid
+		}
+		keyRaw := strings.TrimSpace(code[:eq])
+		key, ok := tomlKey(keyRaw)
+		value := strings.TrimSpace(code[eq+1:])
+		if !ok || value == "" || sec.kvs[key] != nil || !utf8.ValidString(code) {
+			return nil, invalid
+		}
+		switch {
+		case sec.isEnv:
+			_, ok = parseTOMLString(value)
+		case key == "command":
+			sec.command, ok = parseTOMLString(value)
+			ok = ok && strings.TrimSpace(sec.command) != ""
+		case key == "args":
+			sec.args, ok = parseTOMLStringArray(value)
+		case value[0] == '{':
+			ok = parseTOMLInlineStringTable(value) != nil
+		case value[0] == '[':
+			_, ok = parseTOMLStringArray(value)
+		case value[0] == '"' || value[0] == '\'':
+			_, ok = parseTOMLString(value)
+		default:
+			ok = value == "true" || value == "false" || json.Valid([]byte(value)) && value != "null"
+		}
+		if !ok {
+			return nil, invalid
+		}
+		sec.kvs[key] = &tomlKVRange{startLine: start, endLine: end, indent: leadingWhitespace(lines[start]), rawValue: value, inlineComm: comm}
+	}
+	return sections, nil
 }
 
 func splitTOMLHeaderPath(inner string) []string {
 	var parts []string
-	var cur strings.Builder
-	inQuote := byte(0)
-	escaped := false
-
-	flush := func() {
-		s := strings.TrimSpace(cur.String())
-		if s != "" {
-			parts = append(parts, unquoteTOMLKey(s))
+	for {
+		end := findUnquotedByte(inner, '.')
+		if end < 0 {
+			end = len(inner)
 		}
-		cur.Reset()
+		key, ok := tomlKey(inner[:end])
+		if !ok {
+			return nil
+		}
+		parts = append(parts, key)
+		if end == len(inner) {
+			return parts
+		}
+		inner = inner[end+1:]
 	}
-
-	for i := 0; i < len(inner); i++ {
-		c := inner[i]
-		if inQuote != 0 {
-			cur.WriteByte(c)
-			if inQuote == '"' && escaped {
-				escaped = false
-				continue
-			}
-			if inQuote == '"' && c == '\\' {
-				escaped = true
-			} else if c == inQuote {
-				inQuote = 0
-			}
-			continue
-		}
-		if c == '"' || c == '\'' {
-			inQuote = c
-			cur.WriteByte(c)
-			continue
-		}
-		if c == '.' {
-			flush()
-			continue
-		}
-		cur.WriteByte(c)
-	}
-	flush()
-	return parts
 }
 
-func unquoteTOMLKey(k string) string {
+func tomlKey(k string) (string, bool) {
 	k = strings.TrimSpace(k)
-	if len(k) >= 2 && k[0] == '"' && k[len(k)-1] == '"' {
-		if s, err := strconv.Unquote(k); err == nil {
-			return s
-		}
-		return k[1 : len(k)-1]
+	if k == "" {
+		return "", false
 	}
-	if len(k) >= 2 && k[0] == '\'' && k[len(k)-1] == '\'' {
-		return k[1 : len(k)-1]
+	if k[0] == '"' || k[0] == '\'' {
+		return parseTOMLString(k)
 	}
-	return k
-}
-
-func splitTOMLComment(line string) (code, comment string) {
-	inQuote := byte(0)
-	escaped := false
-	for i := 0; i < len(line); i++ {
-		c := line[i]
-		if inQuote != 0 {
-			if inQuote == '"' && escaped {
-				escaped = false
-				continue
-			}
-			if inQuote == '"' && c == '\\' {
-				escaped = true
-			} else if c == inQuote {
-				inQuote = 0
-			}
-			continue
-		}
-		if c == '"' || c == '\'' {
-			inQuote = c
-			continue
-		}
-		if c == '#' {
-			return line[:i], line[i:]
+	for _, c := range k {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+			return "", false
 		}
 	}
-	return line, ""
+	return k, true
 }
 
 func findUnquotedByte(s string, target byte) int {
@@ -570,37 +588,6 @@ func findUnquotedByte(s string, target byte) int {
 	return -1
 }
 
-func bracketBalance(s string) int {
-	bal := 0
-	inQuote := byte(0)
-	escaped := false
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if inQuote != 0 {
-			if inQuote == '"' && escaped {
-				escaped = false
-				continue
-			}
-			if inQuote == '"' && c == '\\' {
-				escaped = true
-			} else if c == inQuote {
-				inQuote = 0
-			}
-			continue
-		}
-		if c == '"' || c == '\'' {
-			inQuote = c
-			continue
-		}
-		if c == '[' {
-			bal++
-		} else if c == ']' {
-			bal--
-		}
-	}
-	return bal
-}
-
 func leadingWhitespace(s string) string {
 	i := 0
 	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
@@ -611,166 +598,100 @@ func leadingWhitespace(s string) string {
 
 func parseTOMLString(raw string) (string, bool) {
 	s := strings.TrimSpace(raw)
-	if len(s) < 2 {
+	if len(s) < 2 || !utf8.ValidString(s) || s[0] != s[len(s)-1] || s[0] != '"' && s[0] != '\'' {
 		return "", false
 	}
-	if s[0] == '\'' && s[len(s)-1] == '\'' {
-		return s[1 : len(s)-1], true
-	}
-	if s[0] == '"' && s[len(s)-1] == '"' {
-		if u, err := strconv.Unquote(s); err == nil {
-			return u, true
+	for i := 1; i < len(s)-1; i++ {
+		c := s[i]
+		if c == s[0] || c < 32 && c != '\t' || c == 127 {
+			return "", false
 		}
+		if c == '\\' && s[0] == '"' {
+			i++
+			if i >= len(s)-1 || !strings.ContainsRune("btnfr\"\\uU", rune(s[i])) {
+				return "", false
+			}
+		}
+	}
+	if s[0] == '\'' {
 		return s[1 : len(s)-1], true
 	}
-	return "", false
+	u, err := strconv.Unquote(s)
+	return u, err == nil
 }
-
 func parseTOMLStringArray(raw string) ([]string, bool) {
 	s := strings.TrimSpace(raw)
-	if !strings.HasPrefix(s, "[") || !strings.HasSuffix(s, "]") {
+	if len(s) < 2 || s[0] != '[' || s[len(s)-1] != ']' {
 		return nil, false
 	}
-	inner := strings.TrimSpace(s[1 : len(s)-1])
-	if inner == "" {
-		return []string{}, true
+	s = strings.TrimSpace(s[1 : len(s)-1])
+	var args []string
+	for s != "" {
+		end := findUnquotedByte(s, ',')
+		if end < 0 {
+			end = len(s)
+		}
+		val, ok := parseTOMLString(s[:end])
+		if !ok {
+			return nil, false
+		}
+		args = append(args, val)
+		if end == len(s) {
+			break
+		}
+		s = strings.TrimSpace(s[end+1:])
 	}
-
-	var elems []string
-	var cur strings.Builder
-	inQuote := byte(0)
-	escaped := false
-
-	flush := func() {
-		tok := strings.TrimSpace(cur.String())
-		if tok != "" {
-			if val, ok := parseTOMLString(tok); ok {
-				elems = append(elems, val)
-			}
-		}
-		cur.Reset()
-	}
-
-	for i := 0; i < len(inner); i++ {
-		c := inner[i]
-		if inQuote != 0 {
-			cur.WriteByte(c)
-			if inQuote == '"' && escaped {
-				escaped = false
-				continue
-			}
-			if inQuote == '"' && c == '\\' {
-				escaped = true
-			} else if c == inQuote {
-				inQuote = 0
-			}
-			continue
-		}
-		if c == '"' || c == '\'' {
-			inQuote = c
-			cur.WriteByte(c)
-			continue
-		}
-		if c == ',' {
-			flush()
-			continue
-		}
-		cur.WriteByte(c)
-	}
-	flush()
-	return elems, true
+	return args, true
 }
 
 func parseTOMLInlineStringTable(raw string) map[string]string {
 	s := strings.TrimSpace(raw)
-	if !strings.HasPrefix(s, "{") || !strings.HasSuffix(s, "}") {
+	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' || strings.Contains(s, "\n") {
 		return nil
 	}
-	inner := strings.TrimSpace(s[1 : len(s)-1])
-	if inner == "" {
-		return nil
-	}
+	s = strings.TrimSpace(s[1 : len(s)-1])
 	out := make(map[string]string)
-	var cur strings.Builder
-	inQuote := byte(0)
-	escaped := false
-
-	flush := func() {
-		pair := strings.TrimSpace(cur.String())
-		cur.Reset()
-		if pair == "" {
-			return
+	for s != "" {
+		end := findUnquotedByte(s, ',')
+		if end < 0 {
+			end = len(s)
 		}
+		pair := s[:end]
 		eq := findUnquotedByte(pair, '=')
-		if eq < 0 {
-			return
+		if eq < 1 {
+			return nil
 		}
-		k := unquoteTOMLKey(pair[:eq])
-		vRaw := strings.TrimSpace(pair[eq+1:])
-		if v, ok := parseTOMLString(vRaw); ok {
-			out[k] = v
-		} else {
-			out[k] = vRaw
+		key, ok := tomlKey(pair[:eq])
+		if !ok {
+			return nil
+		}
+		if _, exists := out[key]; exists {
+			return nil
+		}
+		value, ok := parseTOMLString(pair[eq+1:])
+		if !ok {
+			return nil
+		}
+		out[key] = value
+		if end == len(s) {
+			break
+		}
+		s = strings.TrimSpace(s[end+1:])
+		if s == "" {
+			return nil
 		}
 	}
-
-	for i := 0; i < len(inner); i++ {
-		c := inner[i]
-		if inQuote != 0 {
-			cur.WriteByte(c)
-			if inQuote == '"' && escaped {
-				escaped = false
-				continue
-			}
-			if inQuote == '"' && c == '\\' {
-				escaped = true
-			} else if c == inQuote {
-				inQuote = 0
-			}
-			continue
-		}
-		if c == '"' || c == '\'' {
-			inQuote = c
-			cur.WriteByte(c)
-			continue
-		}
-		if c == ',' {
-			flush()
-			continue
-		}
-		cur.WriteByte(c)
-	}
-	flush()
 	return out
 }
 
 func formatTOMLString(s string) string {
-	var sb strings.Builder
-	sb.WriteByte('"')
-	for _, r := range s {
-		switch r {
-		case '\\':
-			sb.WriteString(`\\`)
-		case '"':
-			sb.WriteString(`\"`)
-		case '\n':
-			sb.WriteString(`\n`)
-		case '\r':
-			sb.WriteString(`\r`)
-		case '\t':
-			sb.WriteString(`\t`)
-		default:
-			sb.WriteRune(r)
-		}
-	}
-	sb.WriteByte('"')
-	return sb.String()
+	b, _ := json.Marshal(s)
+	return strings.ReplaceAll(string(b), "\x7f", `\u007f`)
 }
-
 func formatTOMLStringArray(items []string) string {
 	parts := make([]string, len(items))
-	for i, item := range items {
-		parts[i] = formatTOMLString(item)
+	for i, s := range items {
+		parts[i] = formatTOMLString(s)
 	}
 	return "[" + strings.Join(parts, ", ") + "]"
 }

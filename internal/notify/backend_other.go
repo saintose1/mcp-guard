@@ -2,7 +2,10 @@
 
 package notify
 
-import "os/exec"
+import (
+	"context"
+	"os/exec"
+)
 
 type linuxBackend struct{}
 
@@ -10,6 +13,8 @@ func newDefaultOSBackend() Backend {
 	return linuxBackend{}
 }
 
+// Send passes "--" before title/body to prevent flag injection and reaps notify-send
+// via the bounded worker with a timeout (MG-060, MG-099).
 func (linuxBackend) Send(n Notification) error {
 	path, err := exec.LookPath("notify-send")
 	if err != nil {
@@ -20,5 +25,9 @@ func (linuxBackend) Send(n Notification) error {
 	if n.Level == LevelError {
 		urgency = "critical"
 	}
-	return exec.Command(path, "-a", "MCP-Guard", "-u", urgency, n.Title, n.Message).Start()
+	title := sanitizeNotifyText(n.Title)
+	msg := sanitizeNotifyText(n.Message)
+	return defaultHelperRunner.Enqueue(func(ctx context.Context) *exec.Cmd {
+		return exec.CommandContext(ctx, path, "-a", "MCP-Guard", "-u", urgency, "--", title, msg)
+	})
 }

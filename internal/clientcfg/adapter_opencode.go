@@ -2,7 +2,6 @@ package clientcfg
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -17,13 +16,17 @@ func (jsoncOpenCodeAdapter) Format() Format    { return FormatJSONCOpenCode }
 func (jsoncOpenCodeAdapter) BackupExt() string { return ".json" }
 
 func (jsoncOpenCodeAdapter) Inspect(raw []byte) ([]ServerInfo, error) {
-	cleaned := bytes.TrimSpace(StripJSONC(raw))
+	cleaned, err := StripJSONCStrict(raw)
+	if err != nil {
+		return nil, fmt.Errorf("parse OpenCode JSONC config: %w", err)
+	}
+	cleaned = bytes.TrimSpace(cleaned)
 	if len(cleaned) == 0 {
 		return nil, nil
 	}
 
-	var root map[string]any
-	if err := json.Unmarshal(cleaned, &root); err != nil {
+	root, err := decodeJSONObjectStrict(cleaned)
+	if err != nil {
 		return nil, fmt.Errorf("parse OpenCode JSONC config: %w", err)
 	}
 
@@ -52,7 +55,10 @@ func (jsoncOpenCodeAdapter) Inspect(raw []byte) ([]ServerInfo, error) {
 
 		srvType, _ := entry["type"].(string)
 		urlVal := firstNonEmptyString(entry["url"], entry["serverUrl"])
-		cmdArr := parseOpenCodeCommand(entry["command"])
+		cmdArr, err := strictOpenCodeCommand(entry["command"], name+".command")
+		if err != nil {
+			return nil, err
+		}
 
 		if strings.EqualFold(srvType, "remote") || (len(cmdArr) == 0 && urlVal != "") {
 			info.Transport = "remote"
@@ -87,13 +93,17 @@ func (jsoncOpenCodeAdapter) Inspect(raw []byte) ([]ServerInfo, error) {
 
 func (jsoncOpenCodeAdapter) Wrap(raw []byte, opts WrapOptions) ([]byte, *WrapResult, error) {
 	res := &WrapResult{Format: FormatJSONCOpenCode}
-	cleaned := bytes.TrimSpace(StripJSONC(raw))
+	cleaned, err := StripJSONCStrict(raw)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parse OpenCode JSONC config: %w", err)
+	}
+	cleaned = bytes.TrimSpace(cleaned)
 	if len(cleaned) == 0 {
 		return raw, res, nil
 	}
 
-	var root map[string]any
-	if err := json.Unmarshal(cleaned, &root); err != nil {
+	root, err := decodeJSONObjectStrict(cleaned)
+	if err != nil {
 		return nil, nil, fmt.Errorf("parse OpenCode JSONC config: %w", err)
 	}
 
@@ -113,7 +123,10 @@ func (jsoncOpenCodeAdapter) Wrap(raw []byte, opts WrapOptions) ([]byte, *WrapRes
 			continue
 		}
 		srvType, _ := entry["type"].(string)
-		cmdArr := parseOpenCodeCommand(entry["command"])
+		cmdArr, err := strictOpenCodeCommand(entry["command"], name+".command")
+		if err != nil {
+			return raw, res, err
+		}
 		urlVal := firstNonEmptyString(entry["url"], entry["serverUrl"])
 
 		if strings.EqualFold(srvType, "remote") || (len(cmdArr) == 0 && urlVal != "") {
@@ -124,7 +137,7 @@ func (jsoncOpenCodeAdapter) Wrap(raw []byte, opts WrapOptions) ([]byte, *WrapRes
 			res.SkippedServers = append(res.SkippedServers, name+" (missing command array)")
 			continue
 		}
-		if isAlreadyWrapped(cmdArr[0], cmdArr[1:]) {
+		if isAlreadyWrappedWithBinary(cmdArr[0], cmdArr[1:], guardBin) {
 			res.SkippedServers = append(res.SkippedServers, name+" (already wrapped)")
 			continue
 		}
@@ -140,23 +153,27 @@ func (jsoncOpenCodeAdapter) Wrap(raw []byte, opts WrapOptions) ([]byte, *WrapRes
 		return raw, res, nil
 	}
 
-	updated, err := json.MarshalIndent(root, "", "  ")
+	sort.Strings(res.WrappedServers)
+	updated, _, _, err := patchJSONFields(raw, servers, res.WrappedServers, true, false)
 	if err != nil {
-		return nil, nil, fmt.Errorf("marshal updated OpenCode config: %w", err)
+		return nil, nil, fmt.Errorf("patch OpenCode JSONC config: %w", err)
 	}
-	updated = append(updated, '\n')
-	res.Diff = simpleLineDiff(string(prettyOrRaw(cleaned)), string(updated))
+	res.Diff = wrapSummary(res.WrappedServers)
 	return updated, res, nil
 }
 
 func (jsoncOpenCodeAdapter) UnwrapInPlace(raw []byte) ([]byte, []string, bool, error) {
-	cleaned := bytes.TrimSpace(StripJSONC(raw))
+	cleaned, err := StripJSONCStrict(raw)
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("parse OpenCode JSONC config: %w", err)
+	}
+	cleaned = bytes.TrimSpace(cleaned)
 	if len(cleaned) == 0 {
 		return raw, nil, false, nil
 	}
 
-	var root map[string]any
-	if err := json.Unmarshal(cleaned, &root); err != nil {
+	root, err := decodeJSONObjectStrict(cleaned)
+	if err != nil {
 		return nil, nil, false, fmt.Errorf("parse OpenCode JSONC config: %w", err)
 	}
 
@@ -172,7 +189,10 @@ func (jsoncOpenCodeAdapter) UnwrapInPlace(raw []byte) ([]byte, []string, bool, e
 		if !ok {
 			continue
 		}
-		cmdArr := parseOpenCodeCommand(entry["command"])
+		cmdArr, err := strictOpenCodeCommand(entry["command"], name+".command")
+		if err != nil {
+			return nil, nil, false, err
+		}
 		if len(cmdArr) < 2 || !isAlreadyWrapped(cmdArr[0], cmdArr[1:]) {
 			continue
 		}
@@ -191,12 +211,7 @@ func (jsoncOpenCodeAdapter) UnwrapInPlace(raw []byte) ([]byte, []string, bool, e
 		return raw, nil, false, nil
 	}
 	sort.Strings(unwrapped)
-	updated, err := json.MarshalIndent(root, "", "  ")
-	if err != nil {
-		return nil, nil, false, err
-	}
-	updated = append(updated, '\n')
-	return updated, unwrapped, true, nil
+	return patchJSONFields(raw, servers, unwrapped, true, false)
 }
 
 // extractOpenCodeServerMap locates the mutable server map inside an OpenCode config,
@@ -240,18 +255,21 @@ func extractOpenCodeServerMap(root map[string]any) map[string]any {
 	return nil
 }
 
-func parseOpenCodeCommand(v any) []string {
+func strictOpenCodeCommand(v any, field string) ([]string, error) {
+	if v == nil {
+		return nil, nil
+	}
 	switch c := v.(type) {
-	case []any:
-		return toStringSlice(c)
-	case []string:
-		return append([]string(nil), c...)
+	case []any, []string:
+		return strictStringSlice(c, field)
 	case string:
 		if strings.TrimSpace(c) != "" {
-			return []string{c}
+			return []string{c}, nil
 		}
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("%s must be a string or array of strings", field)
 	}
-	return nil
 }
 
 func extractOpenCodeEnv(entry map[string]any) map[string]string {

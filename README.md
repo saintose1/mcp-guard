@@ -123,14 +123,14 @@ AI harnesses routinely launch **5-10 MCP servers simultaneously**. Every `mcp-gu
 
 Every installer downloads `SHA256SUMS.txt` from the GitHub Release and aborts with zero changes on disk if any checksum does not match.
 
-**Windows (PowerShell 5.1+ / 7+, installs `mcp-guard.exe` + `mcp-guard-tray.exe` without admin rights):**
+**Windows (PowerShell 5.1+ / 7+, installs `mcp-guard.exe` + `mcp-guard-tray.exe` without admin rights; pin a release tag for supply-chain reproducibility):**
 ```powershell
-irm https://raw.githubusercontent.com/saintose1/mcp-guard/main/install.ps1 | iex
+$env:MCP_GUARD_VERSION='v0.5.0'; irm https://raw.githubusercontent.com/saintose1/mcp-guard/v0.5.0/install.ps1 | iex
 ```
 
 **macOS & Linux (POSIX `sh`, auto-detects `darwin`/`linux` and `amd64`/`arm64`):**
 ```bash
-curl -fsSL https://raw.githubusercontent.com/saintose1/mcp-guard/main/install.sh | sh
+MCP_GUARD_VERSION=v0.5.0 curl -fsSL https://raw.githubusercontent.com/saintose1/mcp-guard/v0.5.0/install.sh | sh
 ```
 
 *(Windows users can also inspect or use the Scoop manifest in [`packaging/scoop/mcp-guard.json`](packaging/scoop/mcp-guard.json).)*
@@ -207,7 +207,7 @@ Preview diffs safely with `--dry-run`, then wrap your stdio MCP servers with aut
       "command": "mcp-guard",
       "args": [
         "wrap", "--server", "filesystem", "--preset", "developer", "--dashboard",
-        "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "./src"
+        "--", "npx", "-y", "@modelcontextprotocol/server-filesystem@2025.3.28", "./src"
       ]
     }
   }
@@ -220,7 +220,7 @@ Preview diffs safely with `--dry-run`, then wrap your stdio MCP servers with aut
 # Existing Codex settings and comments are preserved untouched by `mcp-guard init --client codex`
 [mcp_servers.filesystem]
 command = "mcp-guard"
-args = ["wrap", "--server", "filesystem", "--preset", "developer", "--dashboard", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "./src"]
+args = ["wrap", "--server", "filesystem", "--preset", "developer", "--dashboard", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem@2025.3.28", "./src"]
 startup_timeout_sec = 30
 
 [mcp_servers.filesystem.env]
@@ -239,7 +239,7 @@ NODE_ENV = "production"
         "type": "local",
         "command": [
           "mcp-guard", "wrap", "--server", "filesystem", "--preset", "developer", "--dashboard",
-          "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "./src"
+          "--", "npx", "-y", "@modelcontextprotocol/server-filesystem@2025.3.28", "./src"
         ],
         "environment": {
           "NODE_ENV": "production"
@@ -259,7 +259,7 @@ NODE_ENV = "production"
       "command": "mcp-guard",
       "args": [
         "wrap", "--server", "prod-postgres", "--policy", "./mcp-guard.yaml", "--pin-mode", "strict",
-        "--", "npx", "-y", "@modelcontextprotocol/server-postgres", "postgres://localhost/app"
+        "--", "npx", "-y", "@modelcontextprotocol/server-postgres@0.6.2", "postgres://localhost/app"
       ]
     }
   }
@@ -346,7 +346,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Audit MCP configuration
-        uses: saintose1/mcp-guard@v0.4.0
+        uses: saintose1/mcp-guard@v0.5.0
         with:
           mode: config
           config: .mcp.json
@@ -362,7 +362,7 @@ You can also emit SARIF 2.1.0 directly from the CLI:
 mcp-guard scan --all --sarif results.sarif --fail-on high
 
 # Dynamic stdio tool-poisoning scan with SARIF output to stdout
-mcp-guard scan --sarif - --fail-on critical -- npx -y @modelcontextprotocol/server-filesystem ./src
+mcp-guard scan --sarif - --fail-on critical -- npx -y @modelcontextprotocol/server-filesystem@2025.3.28 ./src
 ```
 
 ---

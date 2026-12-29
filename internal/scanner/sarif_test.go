@@ -3,6 +3,8 @@ package scanner
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -215,5 +217,83 @@ func TestReportShouldFailThresholds(t *testing.T) {
 				t.Errorf("ShouldFail(%q) = %v, want %v", tc.failOn, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestSARIFPathEncodingUNCCheckoutRootAndPrivacy(t *testing.T) {
+	// MG-055 & MG-056: checkout root relative encoding for spaces/#/% + UNC preservation + no secret duplication.
+	checkout := t.TempDir()
+	nestedDir := filepath.Join(checkout, "Team A", "cfg#1")
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgFile := filepath.Join(nestedDir, "mcp%2.json")
+
+	rep := &Report{
+		Target: "all-harnesses",
+		Findings: []Finding{
+			{
+				Server:      "s1",
+				RuleID:      "CONFIG_INSECURE_REMOTE_HTTP",
+				Category:    "network",
+				Severity:    "high",
+				ConfigPath:  cfgFile,
+				Location:    "mcpServers.s1.url",
+				Evidence:    "http://user:pw@remote.example.com/mcp?secret=SHOULD_NOT_LEAK",
+				Description: "Insecure remote HTTP endpoint",
+			},
+			{
+				Server:      "unc-srv",
+				RuleID:      "CONFIG_UNWRAPPED_SERVER",
+				Category:    "config",
+				Severity:    "medium",
+				ConfigPath:  `\\filesrv\share\Team A\mcp.json`,
+				Location:    "mcpServers.unc-srv.command",
+				Evidence:    "npx",
+				Description: "Unwrapped server",
+			},
+			{
+				Server:      "dyn-srv",
+				Tool:        "exec_cmd",
+				RuleID:      "SCHEMA_EXEC_CAPABILITY",
+				Category:    "schema_risk",
+				Severity:    "medium",
+				Location:    "name",
+				Evidence:    "exec_cmd",
+				Description: "Dynamic execution tool",
+			},
+		},
+	}
+
+	doc := BuildSARIFWithOptions(rep, SARIFOptions{Version: "0.4.0", CheckoutRoot: checkout})
+	results := doc.Runs[0].Results
+	if len(results) != 3 {
+		t.Fatalf("expected 3 SARIF results, got %d", len(results))
+	}
+
+	// 1. Checkout-relative URI with percent-encoded space, #, and %.
+	uri0 := results[0].Locations[0].PhysicalLocation.ArtifactLocation.URI
+	if uri0 != "Team%20A/cfg%231/mcp%252.json" {
+		t.Fatalf("unexpected encoded relative URI: %q", uri0)
+	}
+	// Privacy: raw secret query/userinfo must NOT appear in message or properties.
+	rawBytes, _ := json.Marshal(doc)
+	if strings.Contains(string(rawBytes), "SHOULD_NOT_LEAK") || strings.Contains(string(rawBytes), "user:pw") {
+		t.Fatalf("SARIF leaked URL credentials/query: %s", string(rawBytes))
+	}
+	// Message must not duplicate evidence bracket.
+	if strings.Contains(results[0].Message.Text, "[evidence:") {
+		t.Fatalf("SARIF message duplicated evidence: %q", results[0].Message.Text)
+	}
+
+	// 2. UNC path preserved as file://filesrv/share/... with percent-encoded spaces.
+	uri1 := results[1].Locations[0].PhysicalLocation.ArtifactLocation.URI
+	if uri1 != "file://filesrv/share/Team%20A/mcp.json" {
+		t.Fatalf("unexpected UNC URI: %q", uri1)
+	}
+
+	// 3. Dynamic finding includes logicalLocations alongside mcp:// URI.
+	if len(results[2].Locations[0].LogicalLocations) != 1 || results[2].Locations[0].LogicalLocations[0].FullyQualifiedName != "dyn-srv/exec_cmd" {
+		t.Fatalf("expected logicalLocations for dynamic finding, got %+v", results[2].Locations[0].LogicalLocations)
 	}
 }

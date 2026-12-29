@@ -6,26 +6,42 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    name: Build & Publish Cross-Platform Pure-Go Binaries
+  build-and-verify:
+    name: Build & Verify Cross-Platform Pure-Go Binaries
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     steps:
+      - name: Validate release tag format
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "${GITHUB_REF_NAME}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$'; then
+            echo "::error::Invalid release tag '${GITHUB_REF_NAME}'. Expected semver tag like v0.5.0." >&2
+            exit 1
+          fi
+
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@0aaccfd150d50ccaeb58ebd88d36e91967a5f35b # v5.4.0
         with:
-          go-version: "1.23"
+          go-version: "1.24"
 
-      - name: Run vet and unit tests before releasing
+      - name: Run vet, race tests, and pure-Go tests before releasing
+        shell: bash
         run: |
+          set -euo pipefail
+          go mod verify
           go vet ./...
-          go test -race ./...
+          CGO_ENABLED=0 go vet -unsafeptr ./...
+          go test -race -count=1 ./...
+          CGO_ENABLED=0 go test -count=1 ./...
 
       - name: Build pure-Go binaries for Windows, macOS, and Linux
         shell: bash
@@ -35,6 +51,7 @@ jobs:
           mkdir -p dist
           TARGETS=(
             "windows/amd64/.exe"
+            "windows/arm64/.exe"
             "darwin/arm64/"
             "darwin/amd64/"
             "linux/amd64/"
@@ -45,18 +62,98 @@ jobs:
             OUT="dist/mcp-guard-${GOOS}-${GOARCH}${EXT}"
             echo "Building ${OUT} (version ${VERSION}) ..."
             CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
-              go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o "${OUT}" ./cmd/mcp-guard
+              go build -trimpath -ldflags="-s -w -X main.version=${VERSION} -X github.com/saintose1/mcp-guard/internal/buildinfo.version=${VERSION}" -o "${OUT}" ./cmd/mcp-guard
           done
-          echo "Building dist/mcp-guard-tray-windows-amd64.exe (version ${VERSION}) ..."
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
-            go build -trimpath -ldflags="-s -w -H=windowsgui -X main.version=${VERSION}" -o dist/mcp-guard-tray-windows-amd64.exe ./cmd/mcp-guard-tray
+          for TRAY_ARCH in amd64 arm64; do
+            echo "Building dist/mcp-guard-tray-windows-${TRAY_ARCH}.exe (version ${VERSION}) ..."
+            CGO_ENABLED=0 GOOS=windows GOARCH="${TRAY_ARCH}" \
+              go build -trimpath -ldflags="-s -w -H=windowsgui -X main.version=${VERSION} -X github.com/saintose1/mcp-guard/internal/buildinfo.version=${VERSION}" -o "dist/mcp-guard-tray-windows-${TRAY_ARCH}.exe" ./cmd/mcp-guard-tray
+          done
+
+          # Verify built native binary reports exact tag version.
+          ACTUAL_VER="$(./dist/mcp-guard-linux-amd64 --version)"
+          echo "Built binary reports: ${ACTUAL_VER}"
+          if ! printf '%s' "$ACTUAL_VER" | grep -Fq "${VERSION}"; then
+            echo "::error::Built binary version '${ACTUAL_VER}' does not match tag '${VERSION}'." >&2
+            exit 1
+          fi
+
           (cd dist && sha256sum mcp-guard-* > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
+      - name: Verify Scoop manifest matches release artifacts
+        shell: bash
+        run: |
+          python3 -c 'import json, os, re
+version = os.environ["GITHUB_REF_NAME"].lstrip("v")
+sums = {}
+with open("dist/SHA256SUMS.txt", "r", encoding="utf-8") as fh:
+    for line in fh:
+        h, name = line.strip().split(None, 1)
+        sums[name.lstrip("*")] = h.lower()
+with open("packaging/scoop/mcp-guard.json", "r", encoding="utf-8") as fh:
+    manifest = json.load(fh)
+urls = manifest["architecture"]["64bit"]["url"]
+hashes = manifest["architecture"]["64bit"]["hash"]
+assert len(urls) == 2 and len(hashes) == 2, "Scoop manifest must have 2 URLs and 2 hashes"
+# Generate an updated release manifest artifact with exact hashes in URL order.
+manifest["version"] = version
+manifest["architecture"]["64bit"]["url"] = [
+    f"https://github.com/saintose1/mcp-guard/releases/download/v{version}/mcp-guard-windows-amd64.exe#/mcp-guard.exe",
+    f"https://github.com/saintose1/mcp-guard/releases/download/v{version}/mcp-guard-tray-windows-amd64.exe#/mcp-guard-tray.exe",
+]
+manifest["architecture"]["64bit"]["hash"] = [
+    sums["mcp-guard-windows-amd64.exe"],
+    sums["mcp-guard-tray-windows-amd64.exe"],
+]
+for h in manifest["architecture"]["64bit"]["hash"]:
+    assert re.fullmatch(r"[0-9a-f]{64}", h)
+with open("dist/mcp-guard.scoop.json", "w", encoding="utf-8") as out:
+    json.dump(manifest, out, indent=4)
+    out.write("\n")
+'
+
+      - name: Upload verified release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-dist
+          path: dist/
+          retention-days: 1
+
+  publish:
+    name: Attest & Publish GitHub Release
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@eef61447b9ff4aafe5dcd4e0bbf5d482be7e7871 # v4.2.1
+        with:
+          name: release-dist
+          path: dist/
+
+      - name: Verify SHA256SUMS.txt before publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
+      - name: Generate build provenance attestation
+        uses: actions/attest-build-provenance@173725a1209d09b31e93730fe7f1ff3ec2cae742 # v2.2.0
+        with:
+          subject-path: |
+            dist/mcp-guard-*
+            dist/SHA256SUMS.txt
+
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           generate_release_notes: true
           files: |
             dist/mcp-guard-*
             dist/SHA256SUMS.txt
+            dist/mcp-guard.scoop.json

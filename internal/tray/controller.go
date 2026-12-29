@@ -15,11 +15,13 @@ import (
 
 	"github.com/saintose1/mcp-guard/internal/audit"
 	"github.com/saintose1/mcp-guard/internal/autostart"
+	"github.com/saintose1/mcp-guard/internal/buildinfo"
 	"github.com/saintose1/mcp-guard/internal/config"
 	"github.com/saintose1/mcp-guard/internal/demo"
 	"github.com/saintose1/mcp-guard/internal/hitl"
 	"github.com/saintose1/mcp-guard/internal/hub"
 	"github.com/saintose1/mcp-guard/internal/notify"
+	"github.com/saintose1/mcp-guard/internal/procutil"
 	"github.com/saintose1/mcp-guard/internal/scanner"
 	"github.com/saintose1/mcp-guard/internal/security/pinning"
 )
@@ -47,20 +49,20 @@ type Controller struct {
 	dispatcher *notify.Dispatcher
 	httpClient *http.Client
 
-	mu       sync.Mutex
-	onUpdate func(Snapshot)
-	demoBusy bool
-	scanBusy bool
+	mu             sync.Mutex
+	onUpdate       func(Snapshot)
+	demoBusy       bool
+	scanBusy       bool
+	sseCancel      context.CancelFunc
+	sseWG          sync.WaitGroup
+	sseIdleTimeout time.Duration
 }
 
 // NewController initializes the tray controller, attaching to an already running Hub
 // or starting an embedded Hub inside this process if none is listening.
 func NewController(opts Options) (*Controller, error) {
-	if opts.ListenAddr == "" {
-		opts.ListenAddr = "127.0.0.1:4040"
-	}
 	if opts.Version == "" {
-		opts.Version = "0.3.0"
+		opts.Version = buildinfo.Get()
 	}
 	if opts.ErrOut == nil {
 		opts.ErrOut = io.Discard
@@ -70,7 +72,13 @@ func NewController(opts Options) (*Controller, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg.Hub.ListenAddr = opts.ListenAddr
+	// Only override policy hub.listen_addr when the caller explicitly provided ListenAddr (MG-090).
+	if opts.ListenAddr != "" {
+		cfg.Hub.ListenAddr = opts.ListenAddr
+	}
+	if cfg.Hub.ListenAddr == "" {
+		cfg.Hub.ListenAddr = "127.0.0.1:4040"
+	}
 	if opts.PinsPath != "" {
 		cfg.Pinning.StorePath = config.ExpandPath(opts.PinsPath)
 	}
@@ -147,7 +155,7 @@ func (c *Controller) Snapshot() Snapshot {
 	return c.state.Snapshot()
 }
 
-// ConsoleURL returns the dashboard URL with an optional hash route (e.g. "#approvals").
+// ConsoleURL returns the dashboard URL with a validated allowlisted hash route (MG-101).
 func (c *Controller) ConsoleURL(hash string) string {
 	base := "http://" + c.hubAddr
 	hash = strings.TrimSpace(hash)
@@ -157,11 +165,25 @@ func (c *Controller) ConsoleURL(hash string) string {
 	if !strings.HasPrefix(hash, "#") {
 		hash = "#" + hash
 	}
-	return base + "/" + hash
+	switch hash {
+	case "#overview", "#traffic", "#approvals", "#pins":
+		return base + "/" + hash
+	default:
+		return base
+	}
 }
 
-// Close shuts down the embedded Hub only if it was started by this tray process.
+// Close cancels the SSE observer, waits for it to stop, and shuts down the embedded Hub if owned (MG-098).
 func (c *Controller) Close() {
+	c.mu.Lock()
+	cancelSSE := c.sseCancel
+	c.sseCancel = nil
+	c.mu.Unlock()
+	if cancelSSE != nil {
+		cancelSSE()
+	}
+	c.sseWG.Wait()
+
 	if c.ownedHub && c.hubServer != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -178,87 +200,137 @@ func (c *Controller) notifyUI(snap Snapshot) {
 	}
 }
 
-// StartSSEObserver runs a reconnecting SSE observer loop against /api/stream until ctx cancels.
+// StartSSEObserver runs a reconnecting SSE observer loop against /api/stream until ctx cancels or Close() is called (MG-098).
 func (c *Controller) StartSSEObserver(ctx context.Context) {
+	obsCtx, cancel := context.WithCancel(ctx)
+	c.mu.Lock()
+	c.sseCancel = cancel
+	c.mu.Unlock()
+
+	c.sseWG.Add(1)
 	go func() {
-		backoff := 400 * time.Millisecond
+		defer c.sseWG.Done()
+		defer cancel()
+		const initialBackoff = 400 * time.Millisecond
+		backoff := initialBackoff
 		for {
-			if ctx.Err() != nil {
+			if obsCtx.Err() != nil {
 				return
 			}
-			err := c.consumeSSEOnce(ctx)
-			if ctx.Err() != nil {
+			connectedOnce, err := c.consumeSSEOnce(obsCtx)
+			if obsCtx.Err() != nil {
 				return
+			}
+			if connectedOnce {
+				backoff = initialBackoff
 			}
 			if err != nil {
 				snap := c.state.SetConnected(false)
 				c.notifyUI(snap)
 			}
 			select {
-			case <-ctx.Done():
+			case <-obsCtx.Done():
 				return
 			case <-time.After(backoff):
 				if backoff < 5*time.Second {
 					backoff *= 2
+					if backoff > 5*time.Second {
+						backoff = 5 * time.Second
+					}
 				}
 			}
 		}
 	}()
 }
 
-func (c *Controller) consumeSSEOnce(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+c.hubAddr+"/api/stream", nil)
+func (c *Controller) consumeSSEOnce(ctx context.Context) (bool, error) {
+	idleTimeout := c.sseIdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = 45 * time.Second // Hub emits : keepalive every 25s
+	}
+
+	streamCtx, streamCancel := context.WithCancel(ctx)
+	defer streamCancel()
+
+	// Header timeout prevents hanging indefinitely on an unresponsive server (MG-098).
+	headerTimer := time.AfterFunc(10*time.Second, streamCancel)
+	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, "http://"+c.hubAddr+"/api/stream", nil)
 	if err != nil {
-		return err
+		headerTimer.Stop()
+		return false, err
 	}
 	req.Header.Set("Accept", "text/event-stream")
+	if c.token != "" {
+		req.Header.Set(hub.HeaderAuthToken, c.token)
+	}
 
-	sseClient := &http.Client{} // Long-lived stream: no global timeout.
+	sseClient := &http.Client{}
 	resp, err := sseClient.Do(req)
+	headerTimer.Stop()
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("SSE HTTP %d", resp.StatusCode)
+		return false, fmt.Errorf("SSE HTTP %d", resp.StatusCode)
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if !strings.Contains(ct, "text/event-stream") {
+		return false, fmt.Errorf("unexpected SSE content-type %q", ct)
 	}
 
 	c.notifyUI(c.state.SetConnected(true))
 
+	// Idle/heartbeat watchdog detects silent half-open TCP disconnects (MG-098).
+	idleTimer := time.AfterFunc(idleTimeout, streamCancel)
+	defer idleTimer.Stop()
+
+	const (
+		maxSSELineBytes  = 1 << 20
+		maxSSEDataLines  = 256
+		maxSSEEventBytes = 4 << 20
+	)
 	reader := bufio.NewReaderSize(resp.Body, 64*1024)
 	var eventName string
 	var dataLines []string
+	eventBytes := 0
 
 	dispatchFrame := func() {
 		if len(dataLines) == 0 {
 			eventName = ""
+			eventBytes = 0
 			return
 		}
 		payload := []byte(strings.Join(dataLines, "\n"))
 		c.RouteSSEFrame(eventName, payload)
 		eventName = ""
 		dataLines = nil
+		eventBytes = 0
 	}
 
 	for {
-		line, err := reader.ReadString('\n')
-		if len(line) > 0 {
-			clean := strings.TrimRight(line, "\r\n")
+		rawLine, err := procutil.ReadLineLimited(reader, maxSSELineBytes)
+		if err == nil {
+			idleTimer.Reset(idleTimeout)
+			clean := string(rawLine)
 			if clean == "" {
 				dispatchFrame()
 			} else if strings.HasPrefix(clean, ":") {
-				// Keepalive comment
+				// Keepalive comment resets idle timer above.
 			} else if strings.HasPrefix(clean, "event:") {
 				eventName = strings.TrimSpace(strings.TrimPrefix(clean, "event:"))
 			} else if strings.HasPrefix(clean, "data:") {
-				dataLines = append(dataLines, strings.TrimPrefix(strings.TrimPrefix(clean, "data:"), " "))
+				val := strings.TrimPrefix(strings.TrimPrefix(clean, "data:"), " ")
+				eventBytes += len(val) + 1
+				if len(dataLines) >= maxSSEDataLines || eventBytes > maxSSEEventBytes {
+					return true, fmt.Errorf("SSE frame exceeded size limit")
+				}
+				dataLines = append(dataLines, val)
 			}
+			continue
 		}
-		if err != nil {
-			dispatchFrame()
-			return err
-		}
+		return true, err
 	}
 }
 
@@ -313,18 +385,20 @@ func (c *Controller) RouteSSEFrame(eventName string, data []byte) {
 
 // --- Tray Menu Actions ---
 
-// OpenConsole opens the Security Console in standalone app-window mode and clears unread alerts.
+// OpenConsole opens the Security Console in standalone app-window mode and clears unread alerts on success (MG-101).
 func (c *Controller) OpenConsole(hash string) {
-	snap := c.state.ClearAlert()
-	c.notifyUI(snap)
-	_ = OpenAppWindow(c.ConsoleURL(hash))
+	if err := OpenAppWindow(c.ConsoleURL(hash)); err == nil {
+		snap := c.state.ClearAlert()
+		c.notifyUI(snap)
+	}
 }
 
-// OpenInBrowser opens the Security Console in a normal browser tab and clears unread alerts.
+// OpenInBrowser opens the Security Console in a normal browser tab and clears unread alerts on success (MG-101).
 func (c *Controller) OpenInBrowser(hash string) {
-	snap := c.state.ClearAlert()
-	c.notifyUI(snap)
-	_ = OpenBrowser(c.ConsoleURL(hash))
+	if err := OpenBrowser(c.ConsoleURL(hash)); err == nil {
+		snap := c.state.ClearAlert()
+		c.notifyUI(snap)
+	}
 }
 
 // ClearAlert clears unread threat state back to Calm (or Attention if approvals remain).
@@ -415,15 +489,57 @@ func (c *Controller) ScanAllHarnesses(ctx context.Context) {
 		}
 		defer resp.Body.Close()
 
+		if resp.StatusCode != http.StatusOK {
+			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			msg := strings.TrimSpace(string(errBody))
+			if msg == "" {
+				msg = resp.Status
+			}
+			_ = c.dispatcher.SendImmediate(notify.Notification{
+				Title:   fmt.Sprintf("MCP-Guard: Harness Scan Failed (HTTP %d)", resp.StatusCode),
+				Message: msg,
+				Level:   notify.LevelError,
+			}, false)
+			return
+		}
+
 		var rep scanner.Report
 		if err := json.NewDecoder(resp.Body).Decode(&rep); err != nil {
+			_ = c.dispatcher.SendImmediate(notify.Notification{
+				Title:   "MCP-Guard: Harness Scan Error",
+				Message: "Invalid response from local Hub: " + err.Error(),
+				Level:   notify.LevelError,
+			}, false)
+			return
+		}
+
+		if rep.Incomplete || len(rep.Errors) > 0 {
+			_ = c.dispatcher.SendImmediate(notify.Notification{
+				Title:      "MCP-Guard: Harness Scan Incomplete",
+				Message:    fmt.Sprintf("Scanned %d config(s) with %d error(s) and %d finding(s).", rep.ScannedSources, len(rep.Errors), len(rep.Findings)),
+				Level:      notify.LevelWarning,
+				TargetHash: "#overview",
+			}, false)
+			if rep.HasBlockingFindings() || rep.Medium > 0 {
+				_ = OpenAppWindow(c.ConsoleURL("#overview"))
+			}
+			return
+		}
+
+		if rep.ScannedSources == 0 && len(rep.Findings) == 0 {
+			_ = c.dispatcher.SendImmediate(notify.Notification{
+				Title:      "MCP-Guard: No Harness Configs Found",
+				Message:    "No readable AI harness configuration files were discovered.",
+				Level:      notify.LevelInfo,
+				TargetHash: "#overview",
+			}, false)
 			return
 		}
 
 		if len(rep.Findings) == 0 {
 			_ = c.dispatcher.SendImmediate(notify.Notification{
 				Title:      "MCP-Guard: All Harnesses Clean",
-				Message:    "No security issues detected across installed AI harnesses.",
+				Message:    fmt.Sprintf("No security issues detected across %d scanned config(s).", rep.ScannedSources),
 				Level:      notify.LevelInfo,
 				TargetHash: "#overview",
 			}, false)
@@ -465,11 +581,21 @@ func (c *Controller) RunRedTeamDemo(ctx context.Context) {
 			c.mu.Unlock()
 		}()
 
+		cliBin := resolveCLIBinary()
+		if cliBin == "" {
+			_ = c.dispatcher.SendImmediate(notify.Notification{
+				Title:   "MCP-Guard: CLI Binary Not Found",
+				Message: "Place mcp-guard alongside mcp-guard-tray or on PATH to run the Red-Team Demo.",
+				Level:   notify.LevelError,
+			}, false)
+			return
+		}
+
 		demoCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 		defer cancel()
 
 		results, err := demo.Run(demoCtx, demo.RunOptions{
-			BinaryPath: resolveCLIBinary(),
+			BinaryPath: cliBin,
 			HubAddr:    c.hubAddr,
 			Dashboard:  false, // Already connected to our running Hub!
 			UseColor:   false,

@@ -2,23 +2,40 @@ package tray
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/saintose1/mcp-guard/internal/audit"
 	"github.com/saintose1/mcp-guard/internal/hitl"
 	"github.com/saintose1/mcp-guard/internal/notify"
+	"github.com/saintose1/mcp-guard/internal/scanner"
 	"github.com/saintose1/mcp-guard/internal/security/pinning"
 )
 
 func TestStateMachineTransitionsAndTooltip(t *testing.T) {
 	sm := NewStateMachine("127.0.0.1:4040", true)
-	if snap := sm.Snapshot(); snap.State != StateCalm || !strings.Contains(snap.Tooltip, "Protected") {
-		t.Fatalf("expected initial Calm state, got %+v", snap)
+	// Before initial SSE connection, tooltip must NOT claim Protected (MG-059).
+	if snap := sm.Snapshot(); snap.Connected || strings.Contains(snap.Tooltip, "Protected") || !strings.Contains(snap.Tooltip, "Connecting") {
+		t.Fatalf("expected Connecting tooltip before connect, got %+v", snap)
 	}
+
+	// Once connected, Calm displays Protected.
+	if snap := sm.SetConnected(true); snap.State != StateCalm || !strings.Contains(snap.Tooltip, "Protected") {
+		t.Fatalf("expected Protected tooltip when connected, got %+v", snap)
+	}
+
+	// Disconnecting after connect must show Offline (stale) and NOT Protected.
+	if snap := sm.SetConnected(false); !snap.Stale || strings.Contains(snap.Tooltip, "Protected") || !strings.Contains(snap.Tooltip, "Offline") {
+		t.Fatalf("expected Offline stale tooltip after disconnect, got %+v", snap)
+	}
+	sm.SetConnected(true)
 
 	// 1. Calm -> Attention when HITL approval arrives.
 	snap, fresh := sm.ApplyApprovals([]hitl.ApprovalRequest{
@@ -59,8 +76,12 @@ func TestStateMachineTransitionsAndTooltip(t *testing.T) {
 		t.Fatalf("expected Calm state after ClearAlert, got %+v", snap)
 	}
 
-	// 5. Tooltip stays within Win32 szTip[128] bounds even with large stats.
+	// 5. Historical stats.RugPullCount must NOT re-inflate active RugPullCount after pins are cleared (MG-059).
+	sm.ApplyPins([]pinning.PinRecord{{Server: "evil", Tool: "calc", Status: pinning.StatusApproved}})
 	snap = sm.ApplyStats(audit.Stats{TotalCalls: 9999999, BlockedCount: 123456, RugPullCount: 99})
+	if snap.RugPullCount != 0 || snap.HistoricalRugPulls != 99 {
+		t.Fatalf("expected active RugPullCount=0 and HistoricalRugPulls=99, got %+v", snap)
+	}
 	if len(snap.Tooltip) > 120 {
 		t.Fatalf("tooltip exceeded safe Win32 length: len=%d %q", len(snap.Tooltip), snap.Tooltip)
 	}
@@ -160,5 +181,118 @@ func TestControllerRouteSSEFrames(t *testing.T) {
 	sink.mu.Unlock()
 	if gotCount != 2 { // 1 approval + 1 rug pull (ALLOWED ignored)
 		t.Fatalf("expected exactly 2 notifications routed from SSE, got %d", gotCount)
+	}
+}
+
+func TestControllerScanHTTPErrorIncompleteAndZeroSources(t *testing.T) {
+	// MG-059: verify non-200 HTTP errors, incomplete scans, and 0 scanned configs never report "All Harnesses Clean".
+	cases := []struct {
+		name        string
+		handler     http.HandlerFunc
+		wantContain string
+	}{
+		{
+			name: "http_500_text",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "upstream scan crashed", http.StatusInternalServerError)
+			},
+			wantContain: "HTTP 500",
+		},
+		{
+			name: "zero_sources",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(scanner.Report{Target: "all-harnesses", ScannedSources: 0})
+			},
+			wantContain: "No Harness Configs Found",
+		},
+		{
+			name: "incomplete",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(scanner.Report{Target: "all-harnesses", ScannedSources: 1, Incomplete: true, Errors: []string{"bad json"}})
+			},
+			wantContain: "Incomplete",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := httptest.NewServer(tc.handler)
+			defer ts.Close()
+
+			sink := &testNotifySink{}
+			c := &Controller{
+				hubAddr:    strings.TrimPrefix(ts.URL, "http://"),
+				state:      NewStateMachine(strings.TrimPrefix(ts.URL, "http://"), false),
+				httpClient: ts.Client(),
+				dispatcher: notify.NewDispatcher(notify.Options{Backend: sink}),
+			}
+			c.ScanAllHarnesses(context.Background())
+
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				sink.mu.Lock()
+				n := len(sink.sent)
+				sink.mu.Unlock()
+				if n > 0 {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			sink.mu.Lock()
+			defer sink.mu.Unlock()
+			if len(sink.sent) != 1 {
+				t.Fatalf("expected 1 notification, got %d", len(sink.sent))
+			}
+			if !strings.Contains(sink.sent[0].Title, tc.wantContain) {
+				t.Fatalf("expected title containing %q, got %+v", tc.wantContain, sink.sent[0])
+			}
+		})
+	}
+}
+
+func TestValidateBrowserURL(t *testing.T) {
+	if _, err := ValidateBrowserURL("http://127.0.0.1:4040/#overview"); err != nil {
+		t.Fatalf("expected valid loopback URL, got %v", err)
+	}
+	for _, bad := range []string{"", "file:///C:/Windows/calc.exe", "javascript:alert(1)", "http://127.0.0.1:4040/\nfoo", "cmd://run"} {
+		if _, err := ValidateBrowserURL(bad); err == nil {
+			t.Fatalf("expected rejection for unsafe URL %q", bad)
+		}
+	}
+}
+
+func TestHiDPIIconSizesAndSSEIdleReconnect(t *testing.T) {
+	// MG-114: parameterized HiDPI shield icons for 16, 20, 24, 32 px.
+	for _, px := range []int{16, 20, 24, 32} {
+		ico := GenerateShieldICOSized(StateAlert, px)
+		if ico[6] != byte(px) || ico[7] != byte(px) {
+			t.Fatalf("expected %dx%d ICO header, got %dx%d", px, px, ico[6], ico[7])
+		}
+	}
+
+	// MG-098: silent stalled SSE stream must time out via idle watchdog and transition to disconnected.
+	hang := make(chan struct{})
+	defer close(hang)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-hang:
+		}
+	}))
+	defer ts.Close()
+
+	c := &Controller{
+		hubAddr:        strings.TrimPrefix(ts.URL, "http://"),
+		state:          NewStateMachine(strings.TrimPrefix(ts.URL, "http://"), false),
+		sseIdleTimeout: 120 * time.Millisecond,
+	}
+	connectedOnce, err := c.consumeSSEOnce(context.Background())
+	if !connectedOnce || err == nil {
+		t.Fatalf("expected stalled SSE stream to connect and then abort on idle timeout, got connected=%v err=%v", connectedOnce, err)
 	}
 }

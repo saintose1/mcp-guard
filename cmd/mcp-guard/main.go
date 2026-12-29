@@ -6,11 +6,10 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -18,9 +17,11 @@ import (
 	"github.com/saintose1/mcp-guard/internal/audit"
 	"github.com/saintose1/mcp-guard/internal/autostart"
 	"github.com/saintose1/mcp-guard/internal/bench"
+	"github.com/saintose1/mcp-guard/internal/buildinfo"
 	"github.com/saintose1/mcp-guard/internal/clientcfg"
 	"github.com/saintose1/mcp-guard/internal/config"
 	"github.com/saintose1/mcp-guard/internal/demo"
+	"github.com/saintose1/mcp-guard/internal/filetxn"
 	"github.com/saintose1/mcp-guard/internal/hub"
 	"github.com/saintose1/mcp-guard/internal/proxy"
 	"github.com/saintose1/mcp-guard/internal/scanner"
@@ -29,9 +30,10 @@ import (
 	"github.com/saintose1/mcp-guard/internal/tray"
 )
 
-var version = "0.4.0"
+var version = "0.5.0"
 
 func main() {
+	buildinfo.Set(version)
 	if len(os.Args) < 2 {
 		printUsage()
 		os.Exit(1)
@@ -122,7 +124,7 @@ Commands:
   scan         Audit MCP servers or harness configs (--all, --config, --sarif, --fail-on)
   bench        Run the reproducible 50-case security accuracy & pipeline latency benchmark
   init         Discover AI harness configs, create backups, and wrap MCP servers
-  unwrap       Restore original AI harness configs from backup or in-place
+  unwrap       Remove MCP-Guard wrappers in-place or restore an explicit backup
   pins         Manage cryptographic SHA-256 tool pins (list | approve | revoke | reset)
   audit        Inspect or export JSONL audit logs (--tail N, --export json|csv)
   demo         Run the interactive 5-attack Red-Team simulator through real mcp-guard wrap
@@ -173,7 +175,7 @@ func cmdWrap(ctx context.Context, args []string) error {
 	preset := fs.String("preset", "", "Policy preset: strict | developer | readonly")
 	pinMode := fs.String("pin-mode", "", "Tool pinning mode: tofu | quarantine | strict")
 	pinsPath := fs.String("pins", "", "Path to cryptographic tool pins lockfile")
-	hubAddr := fs.String("hub", "", "Shared Hub listen address (default 127.0.0.1:4040)")
+	hubAddr := fs.String("hub", "", "Shared Hub listen address or off (default 127.0.0.1:4040)")
 	startDashboard := fs.Bool("dashboard", false, "Start embedded Hub & Live Dashboard if none is running")
 
 	if err := fs.Parse(flagArgs); err != nil {
@@ -217,7 +219,10 @@ func cmdWrap(ctx context.Context, args []string) error {
 		return err
 	}
 
-	attach, err := hub.ConnectOrStart(cfg, *startDashboard, auditStore, pinStore)
+	attach := &hub.Attachment{Mode: "standalone"}
+	if *hubAddr != "off" {
+		attach, err = hub.ConnectOrStart(cfg, *startDashboard, auditStore, pinStore)
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[mcp-guard] hub warning (continuing standalone): %v\n", err)
 		attach = &hub.Attachment{Mode: "standalone"}
@@ -303,8 +308,12 @@ func cmdProxy(ctx context.Context, args []string) error {
 		return err
 	}
 
-	attach, err := hub.ConnectOrStart(cfg, *startDashboard, auditStore, pinStore)
+	attach := &hub.Attachment{Mode: "standalone"}
+	if *hubAddr != "off" {
+		attach, err = hub.ConnectOrStart(cfg, *startDashboard, auditStore, pinStore)
+	}
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "[mcp-guard] hub warning (continuing standalone): %v\n", err)
 		attach = &hub.Attachment{Mode: "standalone"}
 	}
 	defer attach.Close()
@@ -336,17 +345,27 @@ func cmdProxy(ctx context.Context, args []string) error {
 		return err
 	}
 
-	fmt.Fprintf(os.Stderr, "[mcp-guard] Streamable HTTP proxy listening on http://%s -> %s\n", *listen, *upstream)
+	fmt.Fprintf(os.Stderr, "[mcp-guard] Streamable HTTP proxy listening on http://%s\n", *listen)
 	if attach.DashboardURL != "" {
 		fmt.Fprintf(os.Stderr, "[mcp-guard] Dashboard: %s (%s)\n", attach.DashboardURL, attach.Mode)
 	}
 	return hp.Serve(ctx)
 }
 
+func flagVisited(fs *flag.FlagSet, name string) bool {
+	visited := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			visited = true
+		}
+	})
+	return visited
+}
+
 func cmdDaemon(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	listen := fs.String("listen", "127.0.0.1:4040", "Hub and Dashboard listen address")
+	listen := fs.String("listen", "", "Hub and Dashboard listen address (overrides policy YAML)")
 	policyPath := fs.String("policy", "", "Optional policy YAML to resolve audit/pins paths")
 	pinsPath := fs.String("pins", "", "Override path to pins.json")
 
@@ -354,7 +373,11 @@ func cmdDaemon(ctx context.Context, args []string) error {
 		return err
 	}
 
-	srv, cfg, err := buildHubServer(*listen, *policyPath, *pinsPath)
+	listenOverride := ""
+	if flagVisited(fs, "listen") {
+		listenOverride = *listen
+	}
+	srv, cfg, err := buildHubServer(listenOverride, *policyPath, *pinsPath)
 	if err != nil {
 		return err
 	}
@@ -370,7 +393,7 @@ func cmdDaemon(ctx context.Context, args []string) error {
 func cmdDashboard(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("dashboard", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	listen := fs.String("listen", "127.0.0.1:4040", "Hub and Dashboard listen address")
+	listen := fs.String("listen", "", "Hub and Dashboard listen address (overrides policy YAML)")
 	noOpen := fs.Bool("no-open", false, "Do not launch system browser automatically")
 	policyPath := fs.String("policy", "", "Optional policy YAML to resolve audit/pins paths")
 	pinsPath := fs.String("pins", "", "Override path to pins.json")
@@ -379,8 +402,24 @@ func cmdDashboard(ctx context.Context, args []string) error {
 		return err
 	}
 
-	url := "http://" + *listen
-	if hub.CheckHealth(*listen) {
+	listenOverride := ""
+	if flagVisited(fs, "listen") {
+		listenOverride = *listen
+	}
+	cfgProbe, err := config.Load(*policyPath, "")
+	if err != nil {
+		return err
+	}
+	effectiveAddr := cfgProbe.Hub.ListenAddr
+	if listenOverride != "" {
+		effectiveAddr = listenOverride
+	}
+	if effectiveAddr == "" {
+		effectiveAddr = "127.0.0.1:4040"
+	}
+
+	url := "http://" + effectiveAddr
+	if hub.CheckHealth(effectiveAddr) {
 		fmt.Printf("MCP-Guard Hub is already running at %s\n", url)
 		if !*noOpen {
 			if err := openBrowser(url); err != nil {
@@ -390,12 +429,12 @@ func cmdDashboard(ctx context.Context, args []string) error {
 		return nil
 	}
 
-	srv, cfg, err := buildHubServer(*listen, *policyPath, *pinsPath)
+	srv, cfg, err := buildHubServer(effectiveAddr, *policyPath, *pinsPath)
 	if err != nil {
 		return err
 	}
 	if err := srv.StartAsync(); err != nil {
-		return fmt.Errorf("start Hub on %s: %w", *listen, err)
+		return fmt.Errorf("start Hub on %s: %w", effectiveAddr, err)
 	}
 
 	boundURL := "http://" + srv.Addr()
@@ -452,20 +491,13 @@ func buildHubServer(listen, policyPath, pinsPath string) (*hub.Server, *config.C
 }
 
 func openBrowser(rawURL string) error {
-	switch runtime.GOOS {
-	case "windows":
-		return exec.Command("rundll32", "url.dll,FileProtocolHandler", rawURL).Start()
-	case "darwin":
-		return exec.Command("open", rawURL).Start()
-	default:
-		return exec.Command("xdg-open", rawURL).Start()
-	}
+	return tray.OpenBrowser(rawURL)
 }
 
 func cmdTray(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("tray", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	listen := fs.String("listen", "127.0.0.1:4040", "Hub and Security Console listen address")
+	listen := fs.String("listen", "", "Hub and Security Console listen address (overrides policy YAML)")
 	openOnStart := fs.Bool("open", false, "Open the Security Console app window immediately on start")
 	policyPath := fs.String("policy", "", "Optional policy YAML to resolve audit/pins paths")
 	pinsPath := fs.String("pins", "", "Override path to pins.json")
@@ -474,8 +506,12 @@ func cmdTray(ctx context.Context, args []string) error {
 		return err
 	}
 
+	listenOverride := ""
+	if flagVisited(fs, "listen") {
+		listenOverride = *listen
+	}
 	return tray.Run(ctx, tray.Options{
-		ListenAddr:  *listen,
+		ListenAddr:  listenOverride,
 		PolicyPath:  *policyPath,
 		PinsPath:    *pinsPath,
 		OpenOnStart: *openOnStart,
@@ -553,11 +589,11 @@ func cmdStatus(args []string) error {
 	hubOnline := hub.CheckHealth(*hubAddr)
 
 	var pinsTotal, pinsVerified, rugPulls, quarantined int
-	activeServers := make(map[string]bool)
+	recentlyObserved := make(map[string]bool)
 	if pinStore, err := pinning.NewStore(pPath); err == nil {
 		for _, rec := range pinStore.List() {
 			pinsTotal++
-			activeServers[rec.Server] = true
+			recentlyObserved[rec.Server] = true
 			switch rec.Status {
 			case pinning.StatusApproved, pinning.StatusTOFU:
 				pinsVerified++
@@ -573,12 +609,16 @@ func cmdStatus(args []string) error {
 	if events, err := audit.ReadJSONL(auditPath, 500); err == nil {
 		for _, ev := range events {
 			if ev.Server != "" {
-				activeServers[ev.Server] = true
+				recentlyObserved[ev.Server] = true
 			}
 		}
 	}
 
-	harnesses := clientcfg.DiscoverAllHarnesses("", activeServers)
+	var liveServers map[string]bool
+	if hubOnline {
+		liveServers = recentlyObserved
+	}
+	harnesses := clientcfg.DiscoverAllHarnessesWithObserved("", liveServers, recentlyObserved)
 
 	type statusPayload struct {
 		Version   string                    `json:"version"`
@@ -659,12 +699,40 @@ func cmdStatus(args []string) error {
 		}
 		fmt.Fprintf(os.Stdout, "%-16s %-10s %6d %9d %s %6d  %s\n",
 			h.Name, det, h.TotalServers, h.WrappedServers, bareStr, h.RemoteServers, pathDisplay)
+		for _, herr := range h.Errors {
+			fmt.Fprintf(os.Stdout, "  %s[error]%s %s\n", cRed, cReset, herr)
+		}
 	}
 
 	fmt.Fprintf(os.Stdout, "%s\n", strings.Repeat("-", 96))
 	fmt.Fprintf(os.Stdout, "%-27s %6d %9d %6d %6d\n\n", "Total across 6 harnesses", totalAll, wrappedAll, bareAll, remoteAll)
 	if bareAll > 0 {
 		fmt.Fprintf(os.Stdout, "Tip: run `mcp-guard init --client auto --dry-run` to preview wrapping %d unprotected server(s).\n\n", bareAll)
+	}
+	return nil
+}
+
+func checkSARIFPath(path string, sources []string) error {
+	dest, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(dest)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	for _, src := range sources {
+		abs, err := filepath.Abs(src)
+		if err != nil {
+			return err
+		}
+		source, err := os.Stat(abs)
+		if err != nil {
+			return err
+		}
+		if abs == dest || (info != nil && os.SameFile(info, source)) {
+			return fmt.Errorf("SARIF output would overwrite input config %q", src)
+		}
 	}
 	return nil
 }
@@ -682,31 +750,48 @@ func cmdScan(ctx context.Context, args []string) error {
 	failOn := fs.String("fail-on", "high", "Exit non-zero threshold: critical | high | medium | low | none")
 
 	if err := fs.Parse(flagArgs); err != nil {
-		return err
+		return &exitCodeError{code: 2, msg: err.Error()}
 	}
 	if err := scanner.ValidateFailOn(*failOn); err != nil {
-		return err
+		return &exitCodeError{code: 2, msg: err.Error()}
 	}
 	if len(targetArgs) == 0 {
 		targetArgs = fs.Args()
 	}
 
-	if !*scanAll && *configPath == "" && len(targetArgs) == 0 {
-		return errors.New("usage: mcp-guard scan [--all] [--config <path>] [--sarif <path>] [--fail-on <level>] [-- <command> [args...]]")
+	// Enforce mutually exclusive scan targets and output formats (MG-089).
+	modeCount := 0
+	if *scanAll {
+		modeCount++
+	}
+	if *configPath != "" {
+		modeCount++
+	}
+	if len(targetArgs) > 0 {
+		modeCount++
+	}
+	if modeCount == 0 {
+		return &exitCodeError{code: 2, msg: "usage: mcp-guard scan [--all] [--config <path>] [--sarif <path>] [--fail-on <level>] [-- <command> [args...]]"}
+	}
+	if modeCount > 1 {
+		return &exitCodeError{code: 2, msg: "conflicting scan targets: specify only one of --all, --config <path>, or -- <command>"}
+	}
+	if *sarifPath == "-" && *asJSON {
+		return &exitCodeError{code: 2, msg: "conflicting output flags: --sarif - cannot be combined with --json"}
 	}
 
 	var report *scanner.Report
-	var err error
+	var scanErr error
 	switch {
 	case *scanAll:
-		report, err = scanner.ScanAllHarnesses("")
+		report, scanErr = scanner.ScanAllHarnesses("")
 	case *configPath != "":
-		report, err = scanner.ScanConfigFile(*configPath)
+		report, scanErr = scanner.ScanConfigFile(*configPath)
 	default:
-		report, err = scanner.ScanStdioServer(ctx, *serverName, targetArgs[0], targetArgs[1:])
+		report, scanErr = scanner.ScanStdioServer(ctx, *serverName, targetArgs[0], targetArgs[1:])
 	}
-	if err != nil {
-		return err
+	if scanErr != nil && report == nil {
+		return scanErr
 	}
 
 	if *sarifPath == "-" {
@@ -715,34 +800,36 @@ func cmdScan(ctx context.Context, args []string) error {
 		}
 	} else {
 		if *sarifPath != "" {
+			if err := checkSARIFPath(*sarifPath, report.Sources); err != nil {
+				return err
+			}
 			if dir := filepath.Dir(*sarifPath); dir != "" && dir != "." {
 				if err := os.MkdirAll(dir, 0o755); err != nil {
 					return fmt.Errorf("create SARIF output directory: %w", err)
 				}
 			}
-			f, err := os.Create(*sarifPath)
-			if err != nil {
-				return fmt.Errorf("create SARIF file %q: %w", *sarifPath, err)
-			}
-			encErr := scanner.ExportSARIF(f, report, version)
-			closeErr := f.Close()
-			if encErr != nil {
-				return fmt.Errorf("write SARIF file %q: %w", *sarifPath, encErr)
-			}
-			if closeErr != nil {
-				return fmt.Errorf("close SARIF file %q: %w", *sarifPath, closeErr)
+			if err := filetxn.Write(*sarifPath, func(w io.Writer) error { return scanner.ExportSARIF(w, report, version) }); err != nil {
+				return fmt.Errorf("write SARIF file %q: %w", *sarifPath, err)
 			}
 		}
 
 		if *asJSON {
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetIndent("", "  ")
-			_ = enc.Encode(report)
+			if err := enc.Encode(report); err != nil {
+				return fmt.Errorf("encode JSON report: %w", err)
+			}
 		} else {
 			scanner.PrintReport(os.Stdout, report, useColor())
 		}
 	}
 
+	if scanErr != nil {
+		return scanErr
+	}
+	if report.Incomplete {
+		return &exitCodeError{code: 1}
+	}
 	shouldFail, err := report.ShouldFail(*failOn)
 	if err != nil {
 		return err
@@ -761,7 +848,13 @@ func cmdBench(ctx context.Context, args []string) error {
 	iterations := fs.Int("iterations", 1000, "Number of full pipeline request+response iterations for latency measurement")
 
 	if err := fs.Parse(args); err != nil {
-		return err
+		return &exitCodeError{code: 2, msg: err.Error()}
+	}
+	if *asJSON && *asMarkdown {
+		return &exitCodeError{code: 2, msg: "conflicting output flags: --json and --markdown are mutually exclusive"}
+	}
+	if fs.NArg() > 0 {
+		return &exitCodeError{code: 2, msg: fmt.Sprintf("unexpected positional arguments for bench: %v", fs.Args())}
 	}
 
 	rep, err := bench.Run(ctx, bench.Options{
@@ -798,8 +891,8 @@ func cmdInit(args []string) error {
 	project := fs.Bool("project", false, "Target project-local harness configs in the current working directory")
 	configFile := fs.String("config", "", "Explicit path to a harness config file (JSON, JSONC, or TOML)")
 	policyPath := fs.String("policy", "", "Policy file path to pass to wrapped servers")
-	preset := fs.String("preset", "developer", "Preset to pass to wrapped servers")
-	pinMode := fs.String("pin-mode", "tofu", "Pinning mode to pass to wrapped servers")
+	preset := fs.String("preset", "", "Preset to pass to wrapped servers")
+	pinMode := fs.String("pin-mode", "", "Pinning mode to pass to wrapped servers")
 	dashboard := fs.Bool("dashboard", true, "Pass --dashboard to wrapped servers")
 	dryRun := fs.Bool("dry-run", false, "Preview diff without modifying files")
 
@@ -862,10 +955,6 @@ func cmdInit(args []string) error {
 		} else {
 			fmt.Printf("  Backup saved to: %s\n", res.BackupPath)
 		}
-		fmt.Println("  Diff:")
-		for _, line := range strings.Split(strings.TrimRight(res.Diff, "\n"), "\n") {
-			fmt.Println("    " + line)
-		}
 	}
 	return nil
 }
@@ -876,12 +965,28 @@ func cmdUnwrap(args []string) error {
 	client := fs.String("client", "auto", "Target harness: auto | antigravity | codex | opencode | claude-code | claude | cursor")
 	project := fs.Bool("project", false, "Target project-local harness configs in the current working directory")
 	configFile := fs.String("config", "", "Explicit path to a harness config file")
-	dryRun := fs.Bool("dry-run", false, "Preview restore without modifying files")
+	restore := fs.String("restore-backup", "", "Explicit backup file to restore (requires --config)")
+	dryRun := fs.Bool("dry-run", false, "Preview unwrap without modifying files")
 
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
+	if *restore != "" {
+		if *configFile == "" {
+			return errors.New("--restore-backup requires --config")
+		}
+		saved, err := clientcfg.RestoreBackup(*configFile, *restore, *dryRun)
+		if err != nil {
+			return err
+		}
+		if *dryRun {
+			fmt.Printf("Would restore %s from %s\n", *configFile, *restore)
+		} else {
+			fmt.Printf("Restored %s. Previous config saved to %s\n", *configFile, saved)
+		}
+		return nil
+	}
 	var targets []clientcfg.ClientTarget
 	if *configFile != "" {
 		targets = []clientcfg.ClientTarget{{Client: "custom", Path: *configFile}}
@@ -908,15 +1013,10 @@ func cmdUnwrap(args []string) error {
 			fmt.Println("  Nothing to unwrap.")
 			continue
 		}
-		if res.RestoredFrom != "" {
-			if *dryRun {
-				fmt.Printf("  Would restore from backup: %s\n", res.RestoredFrom)
-			} else {
-				fmt.Printf("  Restored original config from backup: %s\n", res.RestoredFrom)
-			}
-		} else {
-			fmt.Printf("  Unwrapped servers: %s\n", strings.Join(res.Unwrapped, ", "))
+		if *dryRun {
+			fmt.Print("  (dry-run) ")
 		}
+		fmt.Printf("  Unwrapped servers: %s\n", strings.Join(res.Unwrapped, ", "))
 	}
 	return nil
 }
@@ -948,7 +1048,10 @@ func cmdPins(args []string) error {
 	sub := rest[0]
 	switch sub {
 	case "list":
-		records := store.List()
+		records, err := store.Snapshot()
+		if err != nil {
+			return err
+		}
 		if len(records) == 0 {
 			fmt.Println("No tools pinned yet.")
 			return nil
@@ -959,10 +1062,7 @@ func cmdPins(args []string) error {
 			if h == "" {
 				h = r.PendingHash
 			}
-			if len(h) > 16 {
-				h = h[:16]
-			}
-			fmt.Printf("%-18s %-24s %-12s %-18s %s\n", r.Server, r.Tool, strings.ToUpper(string(r.Status)), h, r.LastSeen.Format(time.RFC3339))
+			fmt.Printf("%-18s %-24s %-12s %-18s %s\n", r.Server, r.Tool, strings.ToUpper(string(r.Status)), pinning.ShortHash(h), r.LastSeen.Format(time.RFC3339))
 			if r.Diff != "" {
 				fmt.Println("  Rug Pull Diff:")
 				for _, line := range strings.Split(r.Diff, "\n") {
@@ -980,7 +1080,7 @@ func cmdPins(args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("Approved %s/%s (sha256:%s)\n", rec.Server, rec.Tool, rec.Hash[:16])
+		fmt.Printf("Approved %s/%s (sha256:%s)\n", rec.Server, rec.Tool, pinning.ShortHash(rec.Hash))
 		return nil
 
 	case "revoke":
@@ -1002,7 +1102,7 @@ func cmdPins(args []string) error {
 		if len(rest) >= 3 {
 			tool = rest[2]
 		}
-		if err := store.Reset(srv, tool); err != nil {
+		if err := store.Reset(srv, tool, len(rest) == 1); err != nil {
 			return err
 		}
 		fmt.Println("Tool pins reset.")
@@ -1034,8 +1134,18 @@ func cmdAudit(args []string) error {
 	events, err := audit.ReadJSONL(p, *tail)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			fmt.Printf("No audit log found at %s yet.\n", p)
-			return nil
+			// Machine-readable export modes must still output valid empty JSON/CSV (MG-089).
+			switch strings.ToLower(strings.TrimSpace(*exportFmt)) {
+			case "json":
+				return audit.ExportJSON(os.Stdout, []audit.Event{})
+			case "csv":
+				return audit.ExportCSV(os.Stdout, []audit.Event{})
+			case "":
+				fmt.Fprintf(os.Stderr, "No audit log found at %s yet.\n", p)
+				return nil
+			default:
+				return &exitCodeError{code: 2, msg: fmt.Sprintf("unsupported export format %q (expected json or csv)", *exportFmt)}
+			}
 		}
 		return err
 	}

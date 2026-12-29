@@ -53,3 +53,19 @@ func TestGetStatusSafeReadOnly(t *testing.T) {
 		t.Fatalf("expected non-empty Platform and Location, got %+v", st)
 	}
 }
+
+func TestDesktopExecEscapingAndWindowsArgQuoting(t *testing.T) {
+	// MG-102: reserved chars (&, $, `, %) in XDG Desktop Entry Exec are properly escaped.
+	entry := RenderDesktopEntry("/opt/A&B/100%/mcp-guard", []string{"tray"})
+	if !strings.Contains(entry, `Exec="/opt/A&B/100%%/mcp-guard" tray`) {
+		t.Fatalf("unexpected XDG Exec escaping:\n%s", entry)
+	}
+	// MG-103: Windows CommandLineToArgvW handles trailing backslashes before quotes accurately.
+	cmd := FormatWindowsCommandLine(`C:\Program Files\MCP Guard\mcp-guard.exe`, []string{`--dir`, `C:\My Path\`})
+	if cmd != `"C:\Program Files\MCP Guard\mcp-guard.exe" --dir "C:\My Path\\"` {
+		t.Fatalf("unexpected Windows command line quoting: %q", cmd)
+	}
+	if parsed := parseFirstExecutable(cmd); parsed != `C:\Program Files\MCP Guard\mcp-guard.exe` {
+		t.Fatalf("parseFirstExecutable got %q", parsed)
+	}
+}

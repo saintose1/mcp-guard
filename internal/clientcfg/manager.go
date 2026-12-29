@@ -5,12 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/saintose1/mcp-guard/internal/config"
+	"github.com/saintose1/mcp-guard/internal/filetxn"
 )
 
 type harnessSpec struct {
@@ -245,15 +250,47 @@ func DiscoverTargetsWithScope(client string, project bool, workDir string) ([]Cl
 	return existing, nil
 }
 
+// SanitizeRemoteURL strips embedded credentials, query strings, and fragments
+// so remote endpoints can be displayed safely in status/API/scan outputs (MG-055).
+func SanitizeRemoteURL(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "<invalid-url>"
+	}
+	sanitized := url.URL{
+		Scheme: strings.ToLower(u.Scheme),
+		Host:   u.Host,
+		Path:   u.Path,
+	}
+	return sanitized.String()
+}
+
 // DiscoverAllHarnesses inspects all 6 supported AI harnesses (checking global configs and
 // optionally project configs under workDir) and returns status for every harness.
 func DiscoverAllHarnesses(workDir string, activeServers map[string]bool) []HarnessStatus {
+	return DiscoverAllHarnessesWithObserved(workDir, activeServers, nil)
+}
+
+// DiscoverAllHarnessesWithObserved inspects all 6 supported AI harnesses, separating
+// confirmed live Hub servers from historically observed servers (MG-050).
+// Project-local server definitions override global definitions of the same name, and
+// every ServerInfo carries its exact ConfigPath and Scope provenance.
+func DiscoverAllHarnessesWithObserved(workDir string, liveServers, recentlyObserved map[string]bool) []HarnessStatus {
 	home, appData, err := resolveHomeAndAppData()
 	if err != nil {
 		home = ""
 	}
 	if workDir == "" {
 		workDir, _ = os.Getwd()
+	}
+
+	type scopedCandidate struct {
+		path  string
+		scope string
 	}
 
 	specs := allHarnessSpecs()
@@ -267,23 +304,28 @@ func DiscoverAllHarnesses(workDir string, activeServers map[string]bool) []Harne
 			Servers: []HarnessServerSummary{},
 		}
 
-		// Collect candidate paths (global first, then project-local).
-		var candidates []string
+		// Collect candidate paths: global first, then project-local so project overrides global.
+		var candidates []scopedCandidate
 		if home != "" {
-			candidates = append(candidates, spec.GlobalPaths(home, appData)...)
+			for _, p := range spec.GlobalPaths(home, appData) {
+				candidates = append(candidates, scopedCandidate{path: p, scope: "global"})
+			}
 		}
 		if workDir != "" {
-			candidates = append(candidates, spec.ProjectPaths(workDir)...)
+			for _, p := range spec.ProjectPaths(workDir) {
+				candidates = append(candidates, scopedCandidate{path: p, scope: "project"})
+			}
 		}
 
 		seenPaths := make(map[string]struct{})
-		seenServerNames := make(map[string]struct{})
+		effectiveByName := make(map[string]ServerInfo)
+		serverOrder := make([]string, 0)
 
-		for _, p := range candidates {
-			if p == "" {
+		for _, cand := range candidates {
+			if cand.path == "" {
 				continue
 			}
-			clean := filepath.Clean(p)
+			clean := filepath.Clean(cand.path)
 			pKey := strings.ToLower(clean)
 			if _, dup := seenPaths[pKey]; dup {
 				continue
@@ -291,43 +333,72 @@ func DiscoverAllHarnesses(workDir string, activeServers map[string]bool) []Harne
 			seenPaths[pKey] = struct{}{}
 
 			fi, statErr := os.Stat(clean)
-			if statErr != nil || fi.IsDir() {
+			if statErr != nil {
+				if !errors.Is(statErr, os.ErrNotExist) {
+					status.Errors = append(status.Errors, fmt.Sprintf("%s: %v", clean, statErr))
+				}
 				continue
 			}
-			status.Installed = true
-			if status.ConfigPath == "" {
-				status.ConfigPath = clean
+			if fi.IsDir() {
+				continue
 			}
 
 			servers, _, inspectErr := InspectFile(clean, spec.Format)
 			if inspectErr != nil {
+				status.Errors = append(status.Errors, inspectErr.Error())
 				continue
 			}
-			for _, srv := range servers {
-				if _, dup := seenServerNames[srv.Name]; dup {
-					continue
-				}
-				seenServerNames[srv.Name] = struct{}{}
-				status.TotalServers++
-				if srv.Transport == "remote" {
-					status.RemoteServers++
-				} else if srv.Wrapped {
-					status.WrappedServers++
-				} else {
-					status.UnwrappedServers++
-				}
-				if activeServers != nil && activeServers[srv.Name] {
-					status.ActiveInHub = true
-				}
-				status.Servers = append(status.Servers, HarnessServerSummary{
-					Name:      srv.Name,
-					Transport: srv.Transport,
-					Wrapped:   srv.Wrapped,
-					URL:       srv.URL,
-					Command:   srv.Command,
-				})
-				status.DetailedServers = append(status.DetailedServers, srv)
+
+			status.Installed = true
+			status.ScannedSources++
+			status.ConfigPaths = append(status.ConfigPaths, clean)
+			if status.ConfigPath == "" {
+				status.ConfigPath = clean
 			}
+
+			for _, srv := range servers {
+				srv.ConfigPath = clean
+				srv.Scope = cand.scope
+				if prev, exists := effectiveByName[srv.Name]; !exists {
+					serverOrder = append(serverOrder, srv.Name)
+					effectiveByName[srv.Name] = srv
+				} else if cand.scope == "project" || prev.Scope == cand.scope {
+					// Project scope explicitly overrides global scope for the same server name.
+					effectiveByName[srv.Name] = srv
+				}
+			}
+		}
+
+		for _, name := range serverOrder {
+			srv := effectiveByName[name]
+			status.TotalServers++
+			if srv.Transport == "remote" {
+				status.RemoteServers++
+			} else if srv.Wrapped {
+				status.WrappedServers++
+			} else {
+				status.UnwrappedServers++
+			}
+			if liveServers != nil && liveServers[srv.Name] {
+				status.ActiveInHub = true
+			}
+			if recentlyObserved != nil && recentlyObserved[srv.Name] {
+				status.RecentlyObserved = true
+			}
+			cmdDisplay := ""
+			if strings.TrimSpace(srv.Command) != "" {
+				cmdDisplay = filepath.Base(strings.ReplaceAll(srv.Command, `\`, "/"))
+			}
+			status.Servers = append(status.Servers, HarnessServerSummary{
+				Name:       srv.Name,
+				Transport:  srv.Transport,
+				Wrapped:    srv.Wrapped,
+				URL:        SanitizeRemoteURL(srv.URL),
+				Command:    cmdDisplay,
+				ConfigPath: srv.ConfigPath,
+				Scope:      srv.Scope,
+			})
+			status.DetailedServers = append(status.DetailedServers, srv)
 		}
 
 		// Populate expected primary global path when not installed (helpful in CLI status output).
@@ -360,6 +431,23 @@ func InspectFile(path string, formatHint Format) ([]ServerInfo, Format, error) {
 
 // WrapFile safely wraps all stdio servers in a harness config file, saving a timestamped backup.
 func WrapFile(target ClientTarget, opts WrapOptions) (*WrapResult, error) {
+	if opts.PolicyPath != "" {
+		path, err := filepath.Abs(config.ExpandPath(opts.PolicyPath))
+		if err != nil {
+			return nil, err
+		}
+		opts.PolicyPath = path
+	}
+	cfg, err := config.Load(opts.PolicyPath, opts.Preset)
+	if err != nil {
+		return nil, err
+	}
+	if opts.PinMode != "" {
+		cfg.Pinning.Mode = strings.ToLower(strings.TrimSpace(opts.PinMode))
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
 	raw, err := os.ReadFile(target.Path)
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", target.Path, err)
@@ -373,7 +461,7 @@ func WrapFile(target ClientTarget, opts WrapOptions) (*WrapResult, error) {
 
 	updated, res, err := adapter.Wrap(raw, opts)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", target.Path, err)
+		return &WrapResult{Path: target.Path, Format: format}, fmt.Errorf("%s: %w", target.Path, err)
 	}
 	res.Client = target.Client
 	res.Name = target.Name
@@ -384,46 +472,20 @@ func WrapFile(target ClientTarget, opts WrapOptions) (*WrapResult, error) {
 		return res, nil
 	}
 
-	ext := adapter.BackupExt()
-	if strings.EqualFold(filepath.Ext(target.Path), ".jsonc") {
-		ext = ".jsonc"
-	}
-	backupPath := fmt.Sprintf("%s.mcp-guard-backup-%s%s", target.Path, time.Now().UTC().Format("20060102-150405"), ext)
-	if err := os.WriteFile(backupPath, raw, 0o600); err != nil {
-		return nil, fmt.Errorf("create backup %s: %w", backupPath, err)
-	}
-	res.BackupPath = backupPath
-
-	if err := os.WriteFile(target.Path, updated, 0o600); err != nil {
-		return nil, fmt.Errorf("write updated config %s: %w", target.Path, err)
+	res.BackupPath, err = commitConfig(target.Path, format, raw, updated)
+	if err != nil {
+		return nil, err
 	}
 	return res, nil
 }
 
-// UnwrapFile restores a harness config from its latest timestamped backup,
-// or strips `mcp-guard wrap ... --` prefixes in-place if no backup is found.
+// UnwrapFile removes only wrappers in the current document.
 func UnwrapFile(target ClientTarget, dryRun bool) (*UnwrapResult, error) {
 	res := &UnwrapResult{
 		Client: target.Client,
 		Name:   target.Name,
 		Path:   target.Path,
 		Format: target.Format,
-	}
-
-	backup, err := findLatestBackup(target.Path)
-	if err == nil && backup != "" {
-		rawBackup, rerr := os.ReadFile(backup)
-		if rerr != nil {
-			return nil, fmt.Errorf("read backup %s: %w", backup, rerr)
-		}
-		res.RestoredFrom = backup
-		res.Changed = true
-		if !dryRun {
-			if werr := os.WriteFile(target.Path, rawBackup, 0o600); werr != nil {
-				return nil, fmt.Errorf("restore %s from backup: %w", target.Path, werr)
-			}
-		}
-		return res, nil
 	}
 
 	raw, err := os.ReadFile(target.Path)
@@ -444,35 +506,90 @@ func UnwrapFile(target ClientTarget, dryRun bool) (*UnwrapResult, error) {
 	res.Changed = changed
 
 	if changed && !dryRun {
-		if err := os.WriteFile(target.Path, updated, 0o600); err != nil {
+		if _, err := commitConfig(target.Path, format, raw, updated); err != nil {
 			return nil, fmt.Errorf("write unwrapped config %s: %w", target.Path, err)
 		}
 	}
 	return res, nil
 }
 
-func findLatestBackup(configPath string) (string, error) {
-	dir := filepath.Dir(configPath)
-	prefix := filepath.Base(configPath) + ".mcp-guard-backup-"
-	entries, err := os.ReadDir(dir)
+func RestoreBackup(path, backup string, dryRun bool) (string, error) {
+	if !strings.HasPrefix(filepath.Base(backup), filepath.Base(path)+".mcp-guard-backup-") {
+		return "", errors.New("backup does not match config name")
+	}
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
 	}
-	var backups []string
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasPrefix(e.Name(), prefix) {
-			continue
-		}
-		lower := strings.ToLower(e.Name())
-		if strings.HasSuffix(lower, ".json") || strings.HasSuffix(lower, ".toml") || strings.HasSuffix(lower, ".jsonc") {
-			backups = append(backups, filepath.Join(dir, e.Name()))
-		}
+	data, err := os.ReadFile(backup)
+	if err != nil {
+		return "", err
 	}
-	if len(backups) == 0 {
-		return "", errors.New("no backup found")
+	format := DetectFormat(path, raw)
+	if len(bytes.TrimSpace(data)) == 0 {
+		return "", errors.New("empty backup")
 	}
-	sort.Strings(backups)
-	return backups[len(backups)-1], nil
+	if _, err := adapterForFormat(format).Inspect(data); err != nil {
+		return "", err
+	}
+	if dryRun {
+		return "", nil
+	}
+	return commitConfig(path, format, raw, data)
+}
+
+func commitConfig(path string, format Format, raw, updated []byte) (string, error) {
+	lock, err := filetxn.Lock(path)
+	if err != nil {
+		return "", err
+	}
+	defer lock.Close()
+	check := func() error {
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return errors.New("config must be a regular file")
+		}
+		current, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(raw, current) {
+			return fmt.Errorf("config changed during edit: %s", path)
+		}
+		return nil
+	}
+	if err := check(); err != nil {
+		return "", err
+	}
+	ext := adapterForFormat(format).BackupExt()
+	if strings.EqualFold(filepath.Ext(path), ".jsonc") {
+		ext = ".jsonc"
+	}
+	pattern := filepath.Base(path) + ".mcp-guard-backup-" + time.Now().UTC().Format("20060102-150405") + "-*" + ext
+	f, err := filetxn.CreatePrivate(filepath.Dir(path), pattern)
+	if err != nil {
+		return "", err
+	}
+	if _, err = f.Write(raw); err == nil {
+		err = f.Sync()
+	}
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	if err != nil {
+		os.Remove(f.Name())
+		return "", fmt.Errorf("save backup: %w", err)
+	}
+	err = filetxn.Write(path, func(w io.Writer) error {
+		if _, err := w.Write(updated); err != nil {
+			return err
+		}
+		return check()
+	})
+	return f.Name(), err
 }
 
 func buildWrapArgs(serverName string, opts WrapOptions, origCmd string, origArgs []string) []string {
@@ -495,11 +612,66 @@ func buildWrapArgs(serverName string, opts WrapOptions, origCmd string, origArgs
 }
 
 func isAlreadyWrapped(cmd string, args []string) bool {
-	base := strings.ToLower(filepath.Base(strings.TrimSpace(strings.ReplaceAll(cmd, `\`, "/"))))
-	if base != "mcp-guard" && base != "mcp-guard.exe" {
+	return isAlreadyWrappedWithBinary(cmd, args, "")
+}
+
+// isAlreadyWrappedWithBinary verifies both the wrapper binary identity (supporting renamed
+// binaries via guardBin in addition to mcp-guard/mcp-guard.exe) AND the complete wrap
+// command grammar (`wrap [known-flags...] -- <target> ...`) (MG-113).
+func isAlreadyWrappedWithBinary(cmd string, args []string, guardBin string) bool {
+	if !matchesGuardBinary(cmd, guardBin) {
 		return false
 	}
-	return len(args) > 0 && args[0] == "wrap"
+	return hasValidWrapGrammar(args)
+}
+
+func matchesGuardBinary(cmd, guardBin string) bool {
+	normCmd := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(cmd, `\`, "/")))
+	if normCmd == "" {
+		return false
+	}
+	base := filepath.Base(normCmd)
+	if base == "mcp-guard" || base == "mcp-guard.exe" {
+		return true
+	}
+	if guardBin != "" {
+		normGuard := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(guardBin, `\`, "/")))
+		if normGuard != "" && (normCmd == normGuard || base == filepath.Base(normGuard)) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasValidWrapGrammar(args []string) bool {
+	if len(args) < 3 || args[0] != "wrap" {
+		return false
+	}
+	for i := 1; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return i+1 < len(args) && strings.TrimSpace(args[i+1]) != ""
+		}
+		if !strings.HasPrefix(a, "-") {
+			return false
+		}
+		// Known value-taking flags of `mcp-guard wrap`
+		switch a {
+		case "--server", "-server", "--policy", "-policy", "--preset", "-preset",
+			"--pin-mode", "-pin-mode", "--pins", "-pins", "--hub", "-hub":
+			i++
+			if i >= len(args) {
+				return false
+			}
+		case "--dashboard", "-dashboard":
+		default:
+			if strings.Contains(a, "=") {
+				continue
+			}
+			return false
+		}
+	}
+	return false
 }
 
 func extractWrappedTarget(args []string) (cmd string, rest []string, ok bool) {
@@ -557,56 +729,7 @@ func sortedMapKeys(m map[string]any) []string {
 	return keys
 }
 
-func prettyOrRaw(raw []byte) []byte {
-	var buf bytes.Buffer
-	if err := json.Indent(&buf, raw, "", "  "); err == nil {
-		buf.WriteByte('\n')
-		return buf.Bytes()
-	}
-	return raw
-}
-
-func simpleLineDiff(oldText, newText string) string {
-	oldLines := strings.Split(strings.TrimRight(oldText, "\n"), "\n")
-	newLines := strings.Split(strings.TrimRight(newText, "\n"), "\n")
-
-	m, n := len(oldLines), len(newLines)
-	dp := make([][]int, m+1)
-	for i := range dp {
-		dp[i] = make([]int, n+1)
-	}
-	for i := m - 1; i >= 0; i-- {
-		for j := n - 1; j >= 0; j-- {
-			if oldLines[i] == newLines[j] {
-				dp[i][j] = dp[i+1][j+1] + 1
-			} else if dp[i+1][j] >= dp[i][j+1] {
-				dp[i][j] = dp[i+1][j]
-			} else {
-				dp[i][j] = dp[i][j+1]
-			}
-		}
-	}
-
-	var sb strings.Builder
-	i, j := 0, 0
-	for i < m && j < n {
-		if oldLines[i] == newLines[j] {
-			sb.WriteString("  " + oldLines[i] + "\n")
-			i++
-			j++
-		} else if dp[i+1][j] >= dp[i][j+1] {
-			sb.WriteString("- " + oldLines[i] + "\n")
-			i++
-		} else {
-			sb.WriteString("+ " + newLines[j] + "\n")
-			j++
-		}
-	}
-	for ; i < m; i++ {
-		sb.WriteString("- " + oldLines[i] + "\n")
-	}
-	for ; j < n; j++ {
-		sb.WriteString("+ " + newLines[j] + "\n")
-	}
-	return sb.String()
+// Summarize only the operation. Neither arguments nor environment enter the diff.
+func wrapSummary(names []string) string {
+	return fmt.Sprintf("Added mcp-guard wrap to %d stdio server(s)", len(names))
 }

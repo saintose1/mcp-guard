@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 func desktopPath() (string, error) {
-	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+	// Per XDG Base Directory Specification, ignore relative XDG_CONFIG_HOME paths (MG-102).
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" && filepath.IsAbs(xdg) {
 		return filepath.Join(xdg, "autostart", DesktopFile), nil
 	}
 	home, err := os.UserHomeDir()
@@ -20,7 +22,8 @@ func desktopPath() (string, error) {
 	return filepath.Join(home, ".config", "autostart", DesktopFile), nil
 }
 
-// GetStatus reports whether the XDG autostart desktop entry exists.
+// GetStatus checks whether the XDG autostart desktop entry exists and references
+// a valid existing executable (MG-103).
 func GetStatus() (Status, error) {
 	p, err := desktopPath()
 	if err != nil {
@@ -30,9 +33,41 @@ func GetStatus() (Status, error) {
 		Platform: "linux",
 		Location: p,
 	}
-	if _, err := os.Stat(p); err == nil {
-		st.Enabled = true
+	fi, statErr := os.Stat(p)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return st, nil
+		}
+		return st, fmt.Errorf("stat desktop entry %s: %w", p, statErr)
 	}
+	if fi.IsDir() {
+		st.ValidationError = "autostart path is a directory"
+		return st, nil
+	}
+	st.Registered = true
+	raw, readErr := os.ReadFile(p)
+	if readErr != nil {
+		st.ValidationError = readErr.Error()
+		return st, nil
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "Exec=") {
+			st.Command = strings.TrimSpace(strings.TrimPrefix(trimmed, "Exec="))
+			break
+		}
+	}
+	if st.Command == "" {
+		st.ValidationError = "desktop entry missing Exec line"
+		return st, nil
+	}
+	exePath := parseFirstExecutable(st.Command)
+	if verr := validateTargetBinary(exePath); verr != nil {
+		st.ValidationError = verr.Error()
+		return st, nil
+	}
+	st.Valid = true
+	st.Enabled = true
 	return st, nil
 }
 
@@ -40,6 +75,9 @@ func GetStatus() (Status, error) {
 func Enable() (Status, error) {
 	exe, args, err := ResolveTrayCommand()
 	if err != nil {
+		return Status{}, err
+	}
+	if _, err := formatDesktopExec(exe, args); err != nil {
 		return Status{}, err
 	}
 	p, err := desktopPath()
@@ -53,12 +91,7 @@ func Enable() (Status, error) {
 	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
 		return Status{}, fmt.Errorf("write desktop entry: %w", err)
 	}
-	return Status{
-		Enabled:  true,
-		Platform: "linux",
-		Command:  exe + " tray",
-		Location: p,
-	}, nil
+	return GetStatus()
 }
 
 // Disable removes ~/.config/autostart/mcp-guard.desktop.

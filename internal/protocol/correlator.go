@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"context"
 	"encoding/json"
 	"sync"
 	"time"
@@ -9,15 +10,15 @@ import (
 // PendingRequest stores contextual metadata about an in-flight JSON-RPC request
 // so responses can be correlated back to their method and invoked tool/resource.
 type PendingRequest struct {
-	IDKey       string
-	RawID       json.RawMessage
+	stop        func()
 	Method      string
 	ToolName    string
 	ResourceURI string
-	Arguments   json.RawMessage
-	ServerName  string
 	CreatedAt   time.Time
 }
+
+const MaxInFlight = 1024
+const PendingTTL = 5 * time.Minute
 
 // Correlator tracks in-flight JSON-RPC requests by canonical ID.
 type Correlator struct {
@@ -33,8 +34,11 @@ func NewCorrelator() *Correlator {
 }
 
 // Track registers an outbound request so its future response can be correlated.
-// Notifications (messages without an ID) are ignored and return nil.
-func (c *Correlator) Track(msg *Message, serverName string) *PendingRequest {
+// Notifications, invalid IDs and already active IDs return nil without mutation.
+func (c *Correlator) Track(msg *Message, _ string) *PendingRequest {
+	return c.TrackContext(context.Background(), msg)
+}
+func (c *Correlator) TrackContext(ctx context.Context, msg *Message) *PendingRequest {
 	if msg == nil || !msg.IsRequest() {
 		return nil
 	}
@@ -44,20 +48,14 @@ func (c *Correlator) Track(msg *Message, serverName string) *PendingRequest {
 	}
 
 	req := &PendingRequest{
-		IDKey:      key,
-		RawID:      append(json.RawMessage(nil), msg.ID...),
-		Method:     msg.Method,
-		ServerName: serverName,
-		CreatedAt:  time.Now().UTC(),
+		Method:    msg.Method,
+		CreatedAt: time.Now().UTC(),
 	}
 
 	switch msg.Method {
 	case MethodToolsCall:
 		if p, err := ParseToolCallParams(msg.Params); err == nil {
 			req.ToolName = p.Name
-			if len(p.Arguments) > 0 {
-				req.Arguments = append(json.RawMessage(nil), p.Arguments...)
-			}
 		}
 	case MethodResourcesRead:
 		if p, err := ParseResourceReadParams(msg.Params); err == nil {
@@ -65,7 +63,29 @@ func (c *Correlator) Track(msg *Message, serverName string) *PendingRequest {
 		}
 	}
 
+	if len(req.Method)+len(req.ToolName)+len(req.ResourceURI) > 16<<10 {
+		return nil
+	}
 	c.mu.Lock()
+	if len(c.pending) >= MaxInFlight {
+		c.mu.Unlock()
+		c.PruneOlderThan(PendingTTL)
+		c.mu.Lock()
+	}
+	if _, exists := c.pending[key]; exists || len(c.pending) >= MaxInFlight || ctx.Err() != nil {
+		c.mu.Unlock()
+		return nil
+	}
+	expire := func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.pending[key] == req {
+			c.removeLocked(key)
+		}
+	}
+	timer := time.AfterFunc(PendingTTL, expire)
+	stop := context.AfterFunc(ctx, expire)
+	req.stop = func() { timer.Stop(); stop() }
 	c.pending[key] = req
 	c.mu.Unlock()
 
@@ -81,7 +101,11 @@ func (c *Correlator) Resolve(id json.RawMessage) (*PendingRequest, bool) {
 	c.mu.Lock()
 	req, exists := c.pending[key]
 	if exists {
-		delete(c.pending, key)
+		c.removeLocked(key)
+		if time.Since(req.CreatedAt) >= PendingTTL {
+			req = nil
+			exists = false
+		}
 	}
 	c.mu.Unlock()
 	return req, exists
@@ -95,6 +119,11 @@ func (c *Correlator) Peek(id json.RawMessage) (*PendingRequest, bool) {
 	}
 	c.mu.Lock()
 	req, exists := c.pending[key]
+	if exists && time.Since(req.CreatedAt) >= PendingTTL {
+		c.removeLocked(key)
+		req = nil
+		exists = false
+	}
 	c.mu.Unlock()
 	return req, exists
 }
@@ -106,7 +135,7 @@ func (c *Correlator) Remove(id json.RawMessage) {
 		return
 	}
 	c.mu.Lock()
-	delete(c.pending, key)
+	c.removeLocked(key)
 	c.mu.Unlock()
 }
 
@@ -121,7 +150,7 @@ func (c *Correlator) PruneOlderThan(ttl time.Duration) int {
 	removed := 0
 	for k, v := range c.pending {
 		if v.CreatedAt.Before(cutoff) {
-			delete(c.pending, k)
+			c.removeLocked(k)
 			removed++
 		}
 	}
@@ -133,4 +162,20 @@ func (c *Correlator) Len() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return len(c.pending)
+}
+
+// Clear drops unresolved requests when an HTTP exchange ends.
+func (c *Correlator) Clear() {
+	c.mu.Lock()
+	for k := range c.pending {
+		c.removeLocked(k)
+	}
+	c.mu.Unlock()
+}
+
+func (c *Correlator) removeLocked(key string) {
+	if req := c.pending[key]; req != nil {
+		req.stop()
+		delete(c.pending, key)
+	}
 }

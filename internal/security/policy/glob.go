@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"fmt"
 	"net/url"
 	"path/filepath"
 	"runtime"
@@ -23,13 +24,15 @@ func matchGlobRunes(p, s []rune) bool {
 	starIdx, matchIdx := -1, 0
 
 	for si < len(s) {
-		if pi < len(p) && (p[pi] == '?' || p[pi] == s[si]) {
-			pi++
-			si++
-		} else if pi < len(p) && p[pi] == '*' {
+		// Evaluate wildcard '*' BEFORE literal character equality so a literal '*'
+		// in the input string never suppresses wildcard backtracking (MG-080).
+		if pi < len(p) && p[pi] == '*' {
 			starIdx = pi
 			matchIdx = si
 			pi++
+		} else if pi < len(p) && (p[pi] == '?' || p[pi] == s[si]) {
+			pi++
+			si++
 		} else if starIdx != -1 {
 			pi = starIdx + 1
 			matchIdx++
@@ -74,8 +77,11 @@ func HasTraversalSequence(raw string) bool {
 			return true
 		}
 		// Strip file:// URI prefix before checking UNC/device paths.
-		trimmed := stripFileScheme(candidate)
+		trimmed := stripFileScheme(strings.TrimSpace(candidate))
 		if strings.HasPrefix(trimmed, `\\?\`) || strings.HasPrefix(trimmed, `\\.\`) {
+			return true
+		}
+		if strings.HasPrefix(trimmed, `\\`) || strings.HasPrefix(trimmed, "//") {
 			return true
 		}
 		norm := strings.ReplaceAll(trimmed, `\`, "/")
@@ -120,11 +126,36 @@ func isASCIIAlpha(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
+func isDriveRelativePath(p string) bool {
+	return len(p) >= 2 && isASCIIAlpha(p[0]) && p[1] == ':' && (len(p) == 2 || (p[2] != '/' && p[2] != '\\'))
+}
+
 // ResolvePathForSandbox normalizes a candidate path to an absolute OS path and,
-// when resolveSymlinks is true, resolves symlinks even when the leaf file does not exist yet.
+// when resolveSymlinks is true, resolves symlinks on existing components while
+// returning explicit errors for permission failures, symlink loops, or unresolvable roots (MG-035).
 func ResolvePathForSandbox(raw string, resolveSymlinks bool) (string, error) {
+	return resolvePathForSandboxMemo(raw, resolveSymlinks, nil)
+}
+
+// resolvePathForSandboxMemo uses an optional per-decision ancestor symlink cache (MG-095)
+// that lives ONLY for the duration of a single CheckFilesystem call so dynamic symlink/junction
+// swaps between calls are always detected immediately.
+func resolvePathForSandboxMemo(raw string, resolveSymlinks bool, memo map[string]string) (string, error) {
 	decoded, _ := DecodePathIteratively(raw)
 	stripped := stripFileScheme(strings.TrimSpace(decoded))
+	if stripped == "" {
+		return "", fmt.Errorf("empty path")
+	}
+	if strings.ContainsRune(stripped, '\x00') {
+		return "", fmt.Errorf("path contains NUL byte")
+	}
+	if isDriveRelativePath(stripped) {
+		return "", fmt.Errorf("ambiguous drive-relative path %q", raw)
+	}
+	if strings.HasPrefix(stripped, `\\`) || strings.HasPrefix(stripped, "//") {
+		return "", fmt.Errorf("UNC/network path %q cannot be verified in local sandbox", raw)
+	}
+
 	expanded := config.ExpandPath(stripped)
 	// Normalize foreign separators before filepath.Clean.
 	osPath := filepath.FromSlash(strings.ReplaceAll(expanded, `\`, "/"))
@@ -132,40 +163,82 @@ func ResolvePathForSandbox(raw string, resolveSymlinks bool) (string, error) {
 
 	absPath, err := filepath.Abs(cleaned)
 	if err != nil {
-		return cleaned, err
+		return "", fmt.Errorf("resolve absolute path %q: %w", raw, err)
 	}
 	if !resolveSymlinks {
 		return absPath, nil
 	}
-	return evalSymlinksAllowMissingLeaf(absPath), nil
+	return evalSymlinksAllowMissingLeafMemo(absPath, memo)
 }
 
-// evalSymlinksAllowMissingLeaf resolves symlinks on the longest existing ancestor
-// of path and reattaches any non-existent suffix segments.
-func evalSymlinksAllowMissingLeaf(absPath string) string {
-	if resolved, err := filepath.EvalSymlinks(absPath); err == nil {
-		return filepath.Clean(resolved)
+// evalSymlinksAllowMissingLeafMemo resolves symlinks on the longest existing ancestor
+// of absPath and reattaches non-existent suffix segments, optionally memoizing resolved
+// ancestors within a single decision call (MG-035, MG-095).
+func evalSymlinksAllowMissingLeafMemo(absPath string, memo map[string]string) (string, error) {
+	if memo != nil {
+		if cached, ok := memo[absPath]; ok {
+			return cached, nil
+		}
+	}
+	resolved, err := filepath.EvalSymlinks(absPath)
+	if err == nil {
+		clean := filepath.Clean(resolved)
+		if memo != nil {
+			memo[absPath] = clean
+		}
+		return clean, nil
+	}
+	if !isMissingPathError(err) {
+		return "", fmt.Errorf("resolve symlinks for %q: %w", absPath, err)
 	}
 
 	var tail []string
 	curr := absPath
-	for {
+	lastErr := err
+	for depth := 0; depth < 256; depth++ {
 		parent := filepath.Dir(curr)
 		if parent == curr {
-			// Reached filesystem root without resolving.
-			return absPath
+			return "", fmt.Errorf("unable to resolve filesystem root %q: %w", curr, lastErr)
 		}
 		tail = append(tail, filepath.Base(curr))
 		curr = parent
-		if resolved, err := filepath.EvalSymlinks(curr); err == nil {
+
+		if memo != nil {
+			if cachedParent, ok := memo[curr]; ok {
+				parts := make([]string, 0, len(tail)+1)
+				parts = append(parts, cachedParent)
+				for i := len(tail) - 1; i >= 0; i-- {
+					parts = append(parts, tail[i])
+				}
+				out := filepath.Clean(filepath.Join(parts...))
+				memo[absPath] = out
+				return out, nil
+			}
+		}
+
+		resolved, err = filepath.EvalSymlinks(curr)
+		if err == nil {
+			cleanParent := filepath.Clean(resolved)
+			if memo != nil {
+				memo[curr] = cleanParent
+			}
 			parts := make([]string, 0, len(tail)+1)
-			parts = append(parts, resolved)
+			parts = append(parts, cleanParent)
 			for i := len(tail) - 1; i >= 0; i-- {
 				parts = append(parts, tail[i])
 			}
-			return filepath.Clean(filepath.Join(parts...))
+			out := filepath.Clean(filepath.Join(parts...))
+			if memo != nil {
+				memo[absPath] = out
+			}
+			return out, nil
 		}
+		if !isMissingPathError(err) {
+			return "", fmt.Errorf("resolve ancestor %q: %w", curr, err)
+		}
+		lastErr = err
 	}
+	return "", fmt.Errorf("path nesting limit exceeded while resolving %q", absPath)
 }
 
 // NormalizeSlashPath converts a path to forward slashes for cross-platform matching.
@@ -193,6 +266,9 @@ func IsSubPath(target, base string) bool {
 	}
 	if b == "/" {
 		return strings.HasPrefix(t, "/")
+	}
+	if runtime.GOOS == "windows" && strings.HasSuffix(b, ":") {
+		return strings.HasPrefix(t, b+"/")
 	}
 	return strings.HasPrefix(t, b+"/")
 }

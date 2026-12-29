@@ -1,18 +1,22 @@
 #!/bin/sh
 # MCP-Guard One-Line Installer for macOS and Linux (POSIX sh)
-# Usage:
-#   curl -fsSL https://raw.githubusercontent.com/saintose1/mcp-guard/main/install.sh | sh
+# Usage (recommended pinned release tag):
+#   MCP_GUARD_VERSION=v0.5.0 curl -fsSL https://raw.githubusercontent.com/saintose1/mcp-guard/v0.5.0/install.sh | sh
 #
 # Optional environment variables:
-#   MCP_GUARD_VERSION     (default: latest, or e.g. v0.4.0)
+#   MCP_GUARD_VERSION     (default: latest, or e.g. v0.5.0)
 #   MCP_GUARD_INSTALL_DIR (default: $HOME/.local/bin)
 
 set -eu
 
 REPO="saintose1/mcp-guard"
 TMP_DIR=""
+STAGED_BIN=""
 
 cleanup() {
+    if [ -n "$STAGED_BIN" ] && [ -e "$STAGED_BIN" ]; then
+        rm -f "$STAGED_BIN"
+    fi
     if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
         rm -rf "$TMP_DIR"
     fi
@@ -29,7 +33,7 @@ download_file() {
     url="$1"
     dest="$2"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL -H "User-Agent: mcp-guard-installer" "$url" -o "$dest"
+        curl -fsSL --retry 3 --retry-delay 2 -H "User-Agent: mcp-guard-installer" "$url" -o "$dest"
     elif command -v wget >/dev/null 2>&1; then
         wget -q -U "mcp-guard-installer" "$url" -O "$dest"
     else
@@ -40,12 +44,29 @@ download_file() {
 fetch_stdout() {
     url="$1"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL -H "User-Agent: mcp-guard-installer" "$url"
+        curl -fsSL --retry 3 --retry-delay 2 -H "User-Agent: mcp-guard-installer" "$url"
     elif command -v wget >/dev/null 2>&1; then
         wget -q -U "mcp-guard-installer" "$url" -O -
     else
         die "neither curl nor wget is installed"
     fi
+}
+
+# Prefer the GitHub web redirect over the unauthenticated REST API to avoid 60 req/hr rate limits (MG-107).
+resolve_latest_tag() {
+    latest_url="https://github.com/${REPO}/releases/latest"
+    tag=""
+    if command -v curl >/dev/null 2>&1; then
+        eff_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' -H "User-Agent: mcp-guard-installer" "$latest_url" 2>/dev/null || true)"
+        case "$eff_url" in
+            */releases/tag/*) tag="${eff_url##*/releases/tag/}" ;;
+        esac
+    fi
+    if [ -z "$tag" ]; then
+        api_json="$(fetch_stdout "https://api.github.com/repos/${REPO}/releases/latest")"
+        tag="$(printf '%s\n' "$api_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    fi
+    printf '%s' "$tag"
 }
 
 compute_sha256() {
@@ -81,10 +102,9 @@ main() {
 
     if [ "$requested_version" = "latest" ]; then
         printf 'Resolving latest MCP-Guard release from GitHub...\n'
-        api_json="$(fetch_stdout "https://api.github.com/repos/${REPO}/releases/latest")"
-        TAG="$(printf '%s\n' "$api_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+        TAG="$(resolve_latest_tag)"
         if [ -z "$TAG" ]; then
-            die "failed to resolve latest release tag from GitHub API"
+            die "failed to resolve latest release tag from GitHub"
         fi
     else
         case "$requested_version" in
@@ -93,11 +113,9 @@ main() {
         esac
     fi
 
-    case "$TAG" in
-        *[!A-Za-z0-9._-]*|"")
-            die "invalid release tag: $TAG"
-            ;;
-    esac
+    if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$'; then
+        die "invalid release tag: $TAG"
+    fi
 
     ASSET="mcp-guard-${OS}-${ARCH}"
     BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
@@ -131,11 +149,17 @@ main() {
     fi
     printf '  Verified SHA-256: %s\n' "$ACTUAL_HASH"
 
-    mkdir -p "$install_dir"
     chmod 755 "${TMP_DIR}/${ASSET}"
-    mv -f "${TMP_DIR}/${ASSET}" "${install_dir}/mcp-guard"
+    INSTALLED_VER="$("${TMP_DIR}/${ASSET}" --version)" || die "downloaded binary failed --version check"
 
-    INSTALLED_VER="$("${install_dir}/mcp-guard" --version)"
+    # Stage inside $install_dir on the same filesystem so mv is a true atomic rename(2) (MG-108).
+    mkdir -p "$install_dir"
+    STAGED_BIN="${install_dir}/.mcp-guard.tmp.$$"
+    cp -p "${TMP_DIR}/${ASSET}" "$STAGED_BIN"
+    chmod 755 "$STAGED_BIN"
+    mv -f "$STAGED_BIN" "${install_dir}/mcp-guard"
+    STAGED_BIN=""
+
     printf '\nInstalled %s to %s/mcp-guard\n' "$INSTALLED_VER" "$install_dir"
 
     case ":${PATH}:" in

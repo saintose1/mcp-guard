@@ -6,8 +6,11 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
+	"time"
+	"unicode/utf16"
 	"unsafe"
 
 	"github.com/saintose1/mcp-guard/internal/notify"
@@ -28,16 +31,16 @@ const (
 	wmContextMenu    = 0x007B
 
 	// Shell_NotifyIcon constants
-	nimAdd             = 0x00000000
-	nimModify          = 0x00000001
-	nimDelete          = 0x00000002
-	nifMessage         = 0x00000001
-	nifIcon            = 0x00000002
-	nifTip             = 0x00000004
-	nifInfo            = 0x00000010
-	niifInfo           = 0x00000001
-	niifWarning        = 0x00000002
-	niifError          = 0x00000003
+	nimAdd              = 0x00000000
+	nimModify           = 0x00000001
+	nimDelete           = 0x00000002
+	nifMessage          = 0x00000001
+	nifIcon             = 0x00000002
+	nifTip              = 0x00000004
+	nifInfo             = 0x00000010
+	niifInfo            = 0x00000001
+	niifWarning         = 0x00000002
+	niifError           = 0x00000003
 	ninBalloonUserClick = 0x0405
 
 	// Menu flags
@@ -64,18 +67,21 @@ const (
 	cmdOpenAuditFolder  = 1009
 	cmdQuit             = 1010
 
-	errAlreadyExists = syscall.Errno(183)
+	errAlreadyExists        = syscall.Errno(183)
+	errClassAlreadyExists   = syscall.Errno(1410)
+	smCxSmIcon              = 49
+	maxBalloonQueue         = 16
 	singleInstanceMutexName = `Local\MCPGuardTraySingleInstance`
 )
 
 var (
-	kernel32               = syscall.NewLazyDLL("kernel32.dll")
-	user32                 = syscall.NewLazyDLL("user32.dll")
-	shell32                = syscall.NewLazyDLL("shell32.dll")
+	kernel32 = syscall.NewLazyDLL("kernel32.dll")
+	user32   = syscall.NewLazyDLL("user32.dll")
+	shell32  = syscall.NewLazyDLL("shell32.dll")
 
-	procCreateMutexW       = kernel32.NewProc("CreateMutexW")
-	procCloseHandle        = kernel32.NewProc("CloseHandle")
-	procGetModuleHandleW   = kernel32.NewProc("GetModuleHandleW")
+	procCreateMutexW     = kernel32.NewProc("CreateMutexW")
+	procCloseHandle      = kernel32.NewProc("CloseHandle")
+	procGetModuleHandleW = kernel32.NewProc("GetModuleHandleW")
 
 	procRegisterClassExW   = user32.NewProc("RegisterClassExW")
 	procCreateWindowExW    = user32.NewProc("CreateWindowExW")
@@ -95,8 +101,9 @@ var (
 	procGetCursorPos       = user32.NewProc("GetCursorPos")
 	procCreateIconFromRes  = user32.NewProc("CreateIconFromResourceEx")
 	procDestroyIcon        = user32.NewProc("DestroyIcon")
+	procGetSystemMetrics   = user32.NewProc("GetSystemMetrics")
 
-	procShellNotifyIconW   = shell32.NewProc("Shell_NotifyIconW")
+	procShellNotifyIconW = shell32.NewProc("Shell_NotifyIconW")
 )
 
 type guid struct {
@@ -160,10 +167,12 @@ type winTrayInstance struct {
 	hwnd           uintptr
 	taskbarCreated uint32
 	icons          map[IconState]uintptr
+	iconPx         int
 
-	mu             sync.Mutex
-	pendingBalloon *notify.Notification
-	lastBalloonURL string
+	mu              sync.Mutex
+	balloonQueue    []notify.Notification
+	droppedBalloons int
+	lastBalloonURL  string
 }
 
 var (
@@ -175,14 +184,18 @@ var (
 // embedded/attached Hub, live SSE updates, dynamic shield icon, context menu, and
 // native Windows Action Center notifications.
 func Run(ctx context.Context, opts Options) error {
-	if opts.ListenAddr == "" {
-		opts.ListenAddr = "127.0.0.1:4040"
-	}
-
-	// Single-instance guard: if another mcp-guard-tray is already running, simply open the console!
+	// Single-instance guard: if another mcp-guard-tray is already running, open the console!
 	mutexHandle, alreadyRunning, err := acquireSingleInstanceMutex()
-	if err == nil && alreadyRunning {
-		_ = OpenAppWindow("http://" + opts.ListenAddr)
+	if err != nil {
+		if opts.ErrOut != nil {
+			_, _ = fmt.Fprintf(opts.ErrOut, "[mcp-guard-tray] single-instance mutex warning: %v\n", err)
+		}
+	} else if alreadyRunning {
+		targetAddr := opts.ListenAddr
+		if targetAddr == "" {
+			targetAddr = "127.0.0.1:4040"
+		}
+		_ = OpenAppWindow("http://" + targetAddr)
 		return nil
 	}
 	if mutexHandle != 0 {
@@ -235,13 +248,13 @@ func Run(ctx context.Context, opts Options) error {
 	return <-doneCh
 }
 
-// Send implements notify.Backend using native Win32 Shell_NotifyIconW (NIF_INFO).
+// Send implements notify.Backend using a bounded FIFO queue over Win32 Shell_NotifyIconW (NIF_INFO) (MG-097).
 func (w *winTrayInstance) Send(n notify.Notification) error {
 	w.mu.Lock()
-	cp := n
-	w.pendingBalloon = &cp
-	if n.TargetHash != "" {
-		w.lastBalloonURL = n.TargetHash
+	if len(w.balloonQueue) >= maxBalloonQueue {
+		w.droppedBalloons++
+	} else {
+		w.balloonQueue = append(w.balloonQueue, n)
 	}
 	hwnd := w.hwnd
 	w.mu.Unlock()
@@ -270,26 +283,53 @@ func (w *winTrayInstance) postClose() {
 	}
 }
 
+func (w *winTrayInstance) destroyIcons() {
+	for st, h := range w.icons {
+		if h != 0 {
+			procDestroyIcon.Call(h)
+			delete(w.icons, st)
+		}
+	}
+}
+
+func (w *winTrayInstance) loadIconsForDPI() error {
+	sm, _, _ := procGetSystemMetrics.Call(smCxSmIcon)
+	px := clampIconSize(int(sm))
+	next := make(map[IconState]uintptr, 3)
+	for _, st := range []IconState{StateCalm, StateAttention, StateAlert} {
+		hIcon, err := createIconFromDIBSized(GenerateShieldDIBSized(st, px), px)
+		if err != nil {
+			for _, created := range next {
+				if created != 0 {
+					procDestroyIcon.Call(created)
+				}
+			}
+			return fmt.Errorf("create tray icon (%s): %w", st, err)
+		}
+		next[st] = hIcon
+	}
+	w.destroyIcons()
+	w.icons = next
+	w.iconPx = px
+	return nil
+}
+
 func (w *winTrayInstance) runWin32Loop(readyCh chan<- error, doneCh chan<- error) {
+	var loopErr error
+	defer func() {
+		doneCh <- loopErr
+	}()
+
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	for _, st := range []IconState{StateCalm, StateAttention, StateAlert} {
-		hIcon, err := createIconFromDIB(GenerateShieldDIB(st))
-		if err != nil {
-			readyCh <- fmt.Errorf("create tray icon (%s): %w", st, err)
-			doneCh <- err
-			return
-		}
-		w.icons[st] = hIcon
+	// Register icon cleanup BEFORE creating any icon handle so partial startup never leaks HICON (MG-096).
+	defer w.destroyIcons()
+	if err := w.loadIconsForDPI(); err != nil {
+		loopErr = err
+		readyCh <- err
+		return
 	}
-	defer func() {
-		for _, h := range w.icons {
-			if h != 0 {
-				procDestroyIcon.Call(h)
-			}
-		}
-	}()
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	className, _ := syscall.UTF16PtrFromString("MCPGuardTrayWindowClass")
@@ -314,7 +354,12 @@ func (w *winTrayInstance) runWin32Loop(readyCh chan<- error, doneCh chan<- error
 		hInstance:     hInst,
 		lpszClassName: className,
 	}
-	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	atom, _, regErr := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	if atom == 0 && regErr != errClassAlreadyExists {
+		loopErr = fmt.Errorf("RegisterClassExW failed: %w", regErr)
+		readyCh <- loopErr
+		return
+	}
 
 	titlePtr, _ := syscall.UTF16PtrFromString("MCP-Guard")
 	hwnd, _, callErr := procCreateWindowExW.Call(
@@ -325,9 +370,8 @@ func (w *winTrayInstance) runWin32Loop(readyCh chan<- error, doneCh chan<- error
 		0, 0, hInst, 0,
 	)
 	if hwnd == 0 {
-		err := fmt.Errorf("CreateWindowExW failed: %w", callErr)
-		readyCh <- err
-		doneCh <- err
+		loopErr = fmt.Errorf("CreateWindowExW failed: %w", callErr)
+		readyCh <- loopErr
 		return
 	}
 
@@ -335,26 +379,49 @@ func (w *winTrayInstance) runWin32Loop(readyCh chan<- error, doneCh chan<- error
 	w.hwnd = hwnd
 	w.mu.Unlock()
 
-	if err := w.addTrayIcon(); err != nil {
+	if err := w.addTrayIconWithRetry(3); err != nil {
+		w.mu.Lock()
+		w.hwnd = 0
+		w.mu.Unlock()
 		procDestroyWindow.Call(hwnd)
+		loopErr = err
 		readyCh <- err
-		doneCh <- err
 		return
 	}
-	defer w.deleteTrayIcon()
+	defer func() {
+		w.deleteTrayIcon()
+		w.mu.Lock()
+		w.hwnd = 0
+		w.mu.Unlock()
+	}()
 
 	readyCh <- nil
 
 	var m msg
 	for {
-		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
-		if int32(ret) <= 0 {
+		ret, _, msgErr := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+		code := int32(ret)
+		if code == 0 {
+			break
+		}
+		if code < 0 {
+			loopErr = fmt.Errorf("GetMessageW failed: %w", msgErr)
 			break
 		}
 		procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
 		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
 	}
-	doneCh <- nil
+}
+
+func (w *winTrayInstance) addTrayIconWithRetry(attempts int) error {
+	var err error
+	for i := 0; i < attempts; i++ {
+		if err = w.addTrayIcon(); err == nil {
+			return nil
+		}
+		time.Sleep(time.Duration(i+1) * 150 * time.Millisecond)
+	}
+	return err
 }
 
 func (w *winTrayInstance) addTrayIcon() error {
@@ -390,20 +457,39 @@ func (w *winTrayInstance) updateTrayIcon() {
 
 func (w *winTrayInstance) showPendingBalloon() {
 	w.mu.Lock()
-	n := w.pendingBalloon
-	w.pendingBalloon = nil
-	w.mu.Unlock()
-	if n == nil {
+	if len(w.balloonQueue) == 0 {
+		w.mu.Unlock()
 		return
+	}
+	n := w.balloonQueue[0]
+	w.balloonQueue = w.balloonQueue[1:]
+	overflow := 0
+	morePending := len(w.balloonQueue) > 0
+	if !morePending && w.droppedBalloons > 0 {
+		overflow = w.droppedBalloons
+		w.droppedBalloons = 0
+	}
+	if n.TargetHash != "" {
+		w.lastBalloonURL = n.TargetHash
+	}
+	hwnd := w.hwnd
+	w.mu.Unlock()
+
+	if hwnd == 0 {
+		return
+	}
+	msgText := n.Message
+	if overflow > 0 {
+		msgText = fmt.Sprintf("%s (+%d more alerts)", msgText, overflow)
 	}
 
 	var nid notifyIconDataW
 	nid.cbSize = uint32(unsafe.Sizeof(nid))
-	nid.hWnd = w.hwnd
+	nid.hWnd = hwnd
 	nid.uID = 1
 	nid.uFlags = nifInfo
 	copyUTF16(nid.szInfoTitle[:], n.Title)
-	copyUTF16(nid.szInfo[:], n.Message)
+	copyUTF16(nid.szInfo[:], msgText)
 	switch n.Level {
 	case notify.LevelError:
 		nid.dwInfoFlags = niifError
@@ -414,6 +500,9 @@ func (w *winTrayInstance) showPendingBalloon() {
 	}
 
 	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+	if morePending {
+		procPostMessageW.Call(hwnd, wmAppShowBalloon, 0, 0)
+	}
 }
 
 func (w *winTrayInstance) deleteTrayIcon() {
@@ -434,7 +523,11 @@ func (w *winTrayInstance) showContextMenu() {
 	snap := w.ctrl.Snapshot()
 	statusWord := "Running"
 	if !snap.Connected {
-		statusWord = "Connecting"
+		if snap.EverConnected {
+			statusWord = "Offline"
+		} else {
+			statusWord = "Connecting"
+		}
 	}
 	headerText := fmt.Sprintf("MCP-Guard • %s (%s)", statusWord, snap.HubAddr)
 	appendMenuItem(hMenu, mfString|mfDisabled|mfGrayed, 0, headerText)
@@ -515,7 +608,8 @@ func winTrayWndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
 
 	if inst != nil {
 		if inst.taskbarCreated != 0 && uMsg == inst.taskbarCreated {
-			_ = inst.addTrayIcon()
+			_ = inst.loadIconsForDPI()
+			_ = inst.addTrayIconWithRetry(3)
 			return 0
 		}
 		switch uMsg {
@@ -549,6 +643,10 @@ func winTrayWndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
 			}
 			return 0
 		case wmClose:
+			inst.deleteTrayIcon()
+			inst.mu.Lock()
+			inst.hwnd = 0
+			inst.mu.Unlock()
 			procDestroyWindow.Call(hwnd)
 			return 0
 		case wmDestroy:
@@ -577,17 +675,18 @@ func acquireSingleInstanceMutex() (handle uintptr, alreadyRunning bool, err erro
 	return h, false, nil
 }
 
-func createIconFromDIB(dib []byte) (uintptr, error) {
+func createIconFromDIBSized(dib []byte, size int) (uintptr, error) {
 	if len(dib) == 0 {
 		return 0, fmt.Errorf("empty icon DIB")
 	}
+	size = clampIconSize(size)
 	hIcon, _, err := procCreateIconFromRes.Call(
 		uintptr(unsafe.Pointer(&dib[0])),
 		uintptr(len(dib)),
 		1,          // fIcon = TRUE
 		0x00030000, // dwVer = Windows icon format
-		iconSize,
-		iconSize,
+		uintptr(size),
+		uintptr(size),
 		0,
 	)
 	if hIcon == 0 {
@@ -597,29 +696,37 @@ func createIconFromDIB(dib []byte) (uintptr, error) {
 }
 
 func appendMenuItem(hMenu uintptr, flags uint32, id uintptr, label string) {
-	var ptr uintptr
-	if label != "" {
-		u, err := syscall.UTF16PtrFromString(label)
-		if err == nil {
-			ptr = uintptr(unsafe.Pointer(u))
-		}
+	if label == "" {
+		procAppendMenuW.Call(hMenu, uintptr(flags), id, 0)
+		return
 	}
-	procAppendMenuW.Call(hMenu, uintptr(flags), id, ptr)
+	clean := strings.ReplaceAll(label, "\x00", "")
+	u, err := syscall.UTF16PtrFromString(clean)
+	if err != nil {
+		procAppendMenuW.Call(hMenu, uintptr(flags), id, 0)
+		return
+	}
+	// Keep the typed *uint16 reference live until the Win32 syscall completes (MG-058).
+	procAppendMenuW.Call(hMenu, uintptr(flags), id, uintptr(unsafe.Pointer(u)))
+	runtime.KeepAlive(u)
 }
 
+// copyUTF16 encodes s into dst with a trailing NUL without splitting a UTF-16
+// surrogate pair at the buffer boundary (MG-097).
 func copyUTF16(dst []uint16, s string) {
 	if len(dst) == 0 {
 		return
 	}
-	u, err := syscall.UTF16FromString(s)
-	if err != nil {
-		dst[0] = 0
-		return
+	clean := strings.ReplaceAll(s, "\x00", "")
+	encoded := utf16.Encode([]rune(clean))
+	maxUnits := len(dst) - 1
+	if len(encoded) > maxUnits {
+		encoded = encoded[:maxUnits]
+		// Do not leave a dangling high surrogate (U+D800..U+DBFF) at the end.
+		if len(encoded) > 0 && encoded[len(encoded)-1] >= 0xD800 && encoded[len(encoded)-1] <= 0xDBFF {
+			encoded = encoded[:len(encoded)-1]
+		}
 	}
-	n := len(u)
-	if n > len(dst) {
-		n = len(dst)
-	}
-	copy(dst[:n], u[:n])
-	dst[len(dst)-1] = 0
+	copy(dst, encoded)
+	dst[len(encoded)] = 0
 }

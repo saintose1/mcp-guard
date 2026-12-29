@@ -9,17 +9,22 @@ import (
 )
 
 const (
-	AppName        = "MCPGuard"
-	LaunchAgentID  = "io.mcpguard.tray"
-	DesktopFile    = "mcp-guard.desktop"
+	AppName       = "MCPGuard"
+	LaunchAgentID = "io.mcpguard.tray"
+	DesktopFile   = "mcp-guard.desktop"
 )
 
 // Status describes the current OS autostart configuration for MCP-Guard.
+// Registered indicates an entry exists in the OS autostart store; Valid indicates
+// the registered command/executable passed syntax and existence checks (MG-103).
 type Status struct {
-	Enabled  bool   `json:"enabled"`
-	Platform string `json:"platform"`
-	Command  string `json:"command,omitempty"`
-	Location string `json:"location"`
+	Enabled         bool   `json:"enabled"`
+	Registered      bool   `json:"registered"`
+	Valid           bool   `json:"valid"`
+	ValidationError string `json:"validation_error,omitempty"`
+	Platform        string `json:"platform"`
+	Command         string `json:"command,omitempty"`
+	Location        string `json:"location"`
 }
 
 // ResolveTrayCommand determines the best binary and arguments for OS autostart.
@@ -75,11 +80,19 @@ func RenderLaunchAgentPlist(exePath string, args []string) string {
 	return sb.String()
 }
 
-// RenderDesktopEntry produces an XDG autostart `.desktop` entry for Linux (~/.config/autostart/).
+// RenderDesktopEntry produces a Freedesktop-compliant XDG autostart `.desktop` entry
+// for Linux (~/.config/autostart/), properly escaping all reserved Exec characters
+// and field-code percent signs (MG-102).
 func RenderDesktopEntry(exePath string, args []string) string {
-	execLine := quoteDesktopArg(exePath)
-	for _, a := range args {
-		execLine += " " + quoteDesktopArg(a)
+	execLine, err := formatDesktopExec(exePath, args)
+	if err != nil {
+		// Fall back to stripping unrepresentable control bytes if called directly without error return.
+		cleanExe := stripControlChars(exePath)
+		cleanArgs := make([]string, len(args))
+		for i, a := range args {
+			cleanArgs[i] = stripControlChars(a)
+		}
+		execLine, _ = formatDesktopExec(cleanExe, cleanArgs)
 	}
 	var sb strings.Builder
 	sb.WriteString("[Desktop Entry]\n")
@@ -92,17 +105,162 @@ func RenderDesktopEntry(exePath string, args []string) string {
 	return sb.String()
 }
 
-// FormatWindowsCommandLine formats an executable path and optional args for HKCU Run.
-func FormatWindowsCommandLine(exePath string, args []string) string {
-	parts := []string{`"` + strings.ReplaceAll(exePath, `"`, `\"`) + `"`}
-	for _, a := range args {
-		if strings.ContainsAny(a, " \t\"") {
-			parts = append(parts, `"`+strings.ReplaceAll(a, `"`, `\"`)+`"`)
-		} else {
-			parts = append(parts, a)
+func formatDesktopExec(exePath string, args []string) (string, error) {
+	if strings.TrimSpace(exePath) == "" {
+		return "", fmt.Errorf("empty executable path")
+	}
+	all := make([]string, 0, 1+len(args))
+	all = append(all, exePath)
+	all = append(all, args...)
+	parts := make([]string, 0, len(all))
+	for _, a := range all {
+		if strings.ContainsAny(a, "\x00\r\n") {
+			return "", fmt.Errorf("desktop Exec argument contains unrepresentable control character")
+		}
+		parts = append(parts, quoteDesktopArg(a))
+	}
+	return strings.Join(parts, " "), nil
+}
+
+// quoteDesktopArg implements the Freedesktop Desktop Entry Exec specification:
+//  1. Literal '%' is doubled to '%%' so it is never interpreted as a field code.
+//  2. Any argument containing reserved Exec characters or empty is double-quoted
+//     with '"', '`', '$', and '\' escaped inside quotes.
+//  3. String-value level escaping doubles backslashes in the desktop file representation (MG-102).
+func quoteDesktopArg(s string) string {
+	// Step 1: Escape '%' field codes -> '%%'.
+	withPct := strings.ReplaceAll(s, "%", "%%")
+
+	// Reserved characters in Desktop Entry Exec keys per Freedesktop spec:
+	// space, tab, newline, ", ', \, >, <, ~, |, &, ;, $, *, ?, #, (, ), `
+	const execReserved = " \t\n\"'\\><~|&;$*?#()`"
+	needsQuote := withPct == "" || strings.ContainsAny(withPct, execReserved)
+	if !needsQuote {
+		return withPct
+	}
+
+	// Step 2: Inside double quotes, escape '"', '`', '$', and '\' with a backslash.
+	// Step 3: Desktop Entry string value parsing interprets '\\' as a single '\', so
+	// double backslashes in the serialized value (`\` -> `\\`, `\"` -> `\\"` etc.)
+	// while keeping simple paths like "/opt/My Tools/mcp-guard" clean.
+	var sb strings.Builder
+	sb.WriteByte('"')
+	for _, r := range withPct {
+		switch r {
+		case '\\':
+			// Literal backslash requires two levels of escaping in Desktop Entry Exec.
+			sb.WriteString(`\\\\`)
+		case '"', '`', '$':
+			sb.WriteString(`\\`)
+			sb.WriteRune(r)
+		default:
+			sb.WriteRune(r)
 		}
 	}
+	sb.WriteByte('"')
+	return sb.String()
+}
+
+// FormatWindowsCommandLine formats an executable path and optional args for HKCU Run
+// following Windows CommandLineToArgvW backslash-and-quote escaping rules (MG-103).
+func FormatWindowsCommandLine(exePath string, args []string) string {
+	parts := make([]string, 0, 1+len(args))
+	parts = append(parts, quoteWindowsArg(exePath, true))
+	for _, a := range args {
+		parts = append(parts, quoteWindowsArg(a, false))
+	}
 	return strings.Join(parts, " ")
+}
+
+func quoteWindowsArg(s string, forceQuote bool) string {
+	if !forceQuote && s != "" && !strings.ContainsAny(s, " \t\"") {
+		return s
+	}
+	var sb strings.Builder
+	sb.WriteByte('"')
+	backslashes := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\\' {
+			backslashes++
+			continue
+		}
+		if c == '"' {
+			// Double all preceding backslashes, then escape the quote.
+			for j := 0; j < backslashes*2+1; j++ {
+				sb.WriteByte('\\')
+			}
+			sb.WriteByte('"')
+			backslashes = 0
+			continue
+		}
+		for j := 0; j < backslashes; j++ {
+			sb.WriteByte('\\')
+		}
+		backslashes = 0
+		sb.WriteByte(c)
+	}
+	// Double trailing backslashes before the closing quote.
+	for j := 0; j < backslashes*2; j++ {
+		sb.WriteByte('\\')
+	}
+	sb.WriteByte('"')
+	return sb.String()
+}
+
+// parseFirstExecutable extracts the executable path from a Windows/Unix command line
+// so GetStatus can verify the registered target actually exists on disk (MG-103).
+func parseFirstExecutable(cmdLine string) string {
+	s := strings.TrimSpace(cmdLine)
+	if s == "" {
+		return ""
+	}
+	if s[0] == '"' {
+		var sb strings.Builder
+		for i := 1; i < len(s); i++ {
+			if s[i] == '\\' && i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\\') {
+				if s[i+1] == '"' {
+					sb.WriteByte('"')
+					i++
+					continue
+				}
+			}
+			if s[i] == '"' {
+				return sb.String()
+			}
+			sb.WriteByte(s[i])
+		}
+		return sb.String()
+	}
+	if idx := strings.IndexAny(s, " \t"); idx >= 0 {
+		return s[:idx]
+	}
+	return s
+}
+
+func validateTargetBinary(exePath string) error {
+	if strings.TrimSpace(exePath) == "" {
+		return fmt.Errorf("empty autostart executable path")
+	}
+	fi, err := os.Stat(exePath)
+	if err != nil {
+		return fmt.Errorf("registered binary not accessible: %w", err)
+	}
+	if fi.IsDir() {
+		return fmt.Errorf("registered path is a directory, not an executable")
+	}
+	return nil
+}
+
+func stripControlChars(s string) string {
+	var sb strings.Builder
+	for _, r := range s {
+		if r == 0 || r == '\r' || r == '\n' {
+			continue
+		}
+		sb.WriteRune(r)
+	}
+	return sb.String()
 }
 
 func xmlEscape(s string) string {
@@ -114,13 +272,4 @@ func xmlEscape(s string) string {
 		"'", "&apos;",
 	)
 	return r.Replace(s)
-}
-
-func quoteDesktopArg(s string) string {
-	if strings.ContainsAny(s, " \t\"'\\") {
-		escaped := strings.ReplaceAll(s, `\`, `\\`)
-		escaped = strings.ReplaceAll(escaped, `"`, `\"`)
-		return `"` + escaped + `"`
-	}
-	return s
 }

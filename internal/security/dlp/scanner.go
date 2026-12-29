@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/saintose1/mcp-guard/internal/config"
@@ -20,12 +21,12 @@ type Finding struct {
 }
 
 type rule struct {
-	name            string
-	severity        string
-	re              *regexp.Regexp
-	valueGroup      int // 0 = replace full match; >0 = replace only capture group valueGroup
-	requireEntropy  bool
-	minLength       int
+	name           string
+	severity       string
+	re             *regexp.Regexp
+	valueGroup     int // 0 = replace full match; >0 = replace only capture group valueGroup
+	requireEntropy bool
+	minLength      int
 }
 
 // Scanner detects and redacts secrets bidirectionally inside structured JSON or plain text.
@@ -35,11 +36,17 @@ type Scanner struct {
 	enabled          bool
 }
 
-var placeholderWords = []string{
-	"redacted", "example", "placeholder", "changeme", "your_api_key",
-	"your-api-key", "insert_here", "replace_me", "dummy", "xxxxxx",
-	"00000000", "12345678", "password123", "test_secret", "fake_value",
+var exactPlaceholders = map[string]struct{}{
+	"redacted": {}, "example": {}, "placeholder": {}, "changeme": {},
+	"your_api_key": {}, "your-api-key": {}, "insert_here": {}, "replace_me": {},
+	"dummy": {}, "password123": {}, "test_secret": {}, "fake_value": {},
+	"your_token_here": {}, "your_secret_here": {}, "not_a_secret": {},
 }
+
+var (
+	uuidRe    = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	hexHashRe = regexp.MustCompile(`(?i)^[0-9a-f]{32,128}$`)
+)
 
 // NewScanner compiles built-in and custom DLP rules from configuration.
 func NewScanner(cfg config.DLPConfig) (*Scanner, error) {
@@ -100,6 +107,13 @@ func NewScanner(cfg config.DLPConfig) (*Scanner, error) {
 			re:       regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`),
 		},
 		{
+			// Credentials embedded in URI/DSN userinfo (postgres://user:pass@host, redis://:pass@host, https://user:tok@host) (MG-076).
+			name:       "DSN_CREDENTIALS",
+			severity:   "high",
+			re:         regexp.MustCompile(`(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver|https?|ftp|sftp)://[^/\s@:]*:([^\s@/?#]{6,})@`),
+			valueGroup: 1,
+		},
+		{
 			name:           "BEARER_TOKEN",
 			severity:       "high",
 			re:             regexp.MustCompile(`(?i)\bBearer\s+([A-Za-z0-9._~+/=-]{20,})\b`),
@@ -152,100 +166,125 @@ func NewScanner(cfg config.DLPConfig) (*Scanner, error) {
 	}, nil
 }
 
-// ScanAndRedactString detects secrets in text and, if redact is true, replaces them with
-// [REDACTED:<TYPE>] placeholders.
+type matchSpan struct {
+	start    int
+	end      int
+	priority int
+	rule     rule
+	secret   string
+}
+
+// ScanAndRedactString collects all matches against the ORIGINAL input text first,
+// resolves overlapping intervals deterministically, and performs single-pass redaction
+// so redact=true and redact=false always yield identical finding sets (MG-074).
 func (s *Scanner) ScanAndRedactString(text, location string, redact bool) (string, []Finding, bool) {
 	if !s.enabled || text == "" {
 		return text, nil, false
 	}
 
-	current := text
-	var findings []Finding
-	changed := false
-
-	for _, r := range s.rules {
+	var spans []matchSpan
+	for prio, r := range s.rules {
 		if r.valueGroup == 0 {
-			matches := r.re.FindAllStringIndex(current, -1)
-			if len(matches) == 0 {
-				continue
-			}
-			var sb strings.Builder
-			sb.Grow(len(current))
-			last := 0
-			ruleMatched := false
-			for _, idx := range matches {
-				secretVal := current[idx[0]:idx[1]]
+			for _, idx := range r.re.FindAllStringIndex(text, -1) {
+				secretVal := text[idx[0]:idx[1]]
 				if strings.HasPrefix(secretVal, "[REDACTED:") {
 					continue
 				}
 				if r.requireEntropy && !s.isHighEntropySecret(secretVal, r.minLength) {
 					continue
 				}
-				ruleMatched = true
-				findings = append(findings, Finding{
-					Type:     r.name,
-					Severity: r.severity,
-					Location: location,
-					Masked:   maskPreview(secretVal),
+				spans = append(spans, matchSpan{
+					start:    idx[0],
+					end:      idx[1],
+					priority: prio,
+					rule:     r,
+					secret:   secretVal,
 				})
-				if redact {
-					sb.WriteString(current[last:idx[0]])
-					sb.WriteString("[REDACTED:" + r.name + "]")
-					last = idx[1]
-				}
-			}
-			if ruleMatched && redact {
-				sb.WriteString(current[last:])
-				current = sb.String()
-				changed = true
 			}
 		} else {
-			submatches := r.re.FindAllStringSubmatchIndex(current, -1)
-			if len(submatches) == 0 {
-				continue
-			}
-			var sb strings.Builder
-			sb.Grow(len(current))
-			last := 0
-			ruleMatched := false
-			for _, idx := range submatches {
+			for _, idx := range r.re.FindAllStringSubmatchIndex(text, -1) {
 				gStart, gEnd := idx[2*r.valueGroup], idx[2*r.valueGroup+1]
 				if gStart < 0 || gEnd < 0 {
 					continue
 				}
-				secretVal := current[gStart:gEnd]
+				secretVal := text[gStart:gEnd]
 				if strings.HasPrefix(secretVal, "[REDACTED:") {
 					continue
 				}
 				if r.requireEntropy && !s.isHighEntropySecret(secretVal, r.minLength) {
 					continue
 				}
-				ruleMatched = true
-				findings = append(findings, Finding{
-					Type:     r.name,
-					Severity: r.severity,
-					Location: location,
-					Masked:   maskPreview(secretVal),
+				spans = append(spans, matchSpan{
+					start:    gStart,
+					end:      gEnd,
+					priority: prio,
+					rule:     r,
+					secret:   secretVal,
 				})
-				if redact {
-					sb.WriteString(current[last:gStart])
-					sb.WriteString("[REDACTED:" + r.name + "]")
-					last = gEnd
-				}
-			}
-			if ruleMatched && redact {
-				sb.WriteString(current[last:])
-				current = sb.String()
-				changed = true
 			}
 		}
 	}
 
-	return current, findings, changed
+	if len(spans) == 0 {
+		return text, nil, false
+	}
+
+	// Deterministic overlap resolution: prefer earlier start, then higher rule priority
+	// (lower priority index), then longer match (MG-074).
+	sort.Slice(spans, func(i, j int) bool {
+		if spans[i].start != spans[j].start {
+			return spans[i].start < spans[j].start
+		}
+		if spans[i].priority != spans[j].priority {
+			return spans[i].priority < spans[j].priority
+		}
+		return (spans[i].end - spans[i].start) > (spans[j].end - spans[j].start)
+	})
+
+	selected := make([]matchSpan, 0, len(spans))
+	for _, sp := range spans {
+		if len(selected) > 0 {
+			prev := selected[len(selected)-1]
+			if sp.start < prev.end {
+				// If a higher-priority rule is strictly contained inside or overlaps a lower-priority rule,
+				// keep the higher-priority match when they share the exact start; otherwise keep the earlier winner.
+				if sp.priority < prev.priority && sp.start == prev.start {
+					selected[len(selected)-1] = sp
+				}
+				continue
+			}
+		}
+		selected = append(selected, sp)
+	}
+
+	findings := make([]Finding, 0, len(selected))
+	for _, sp := range selected {
+		findings = append(findings, Finding{
+			Type:     sp.rule.name,
+			Severity: sp.rule.severity,
+			Location: location,
+			Masked:   maskPreview(sp.secret),
+		})
+	}
+
+	if !redact {
+		return text, findings, false
+	}
+
+	var sb strings.Builder
+	sb.Grow(len(text))
+	last := 0
+	for _, sp := range selected {
+		sb.WriteString(text[last:sp.start])
+		sb.WriteString("[REDACTED:" + sp.rule.name + "]")
+		last = sp.end
+	}
+	sb.WriteString(text[last:])
+	return sb.String(), findings, true
 }
 
-// ScanAndRedactJSON recursively walks a JSON payload, scans all string values,
-// and redacts matched secrets in-place without breaking JSON syntax or structure.
+// ScanAndRedactJSON recursively walks a JSON payload, scans all string values AND dynamic
+// object keys (MG-076), and redacts matched secrets in-place without breaking JSON syntax.
 func (s *Scanner) ScanAndRedactJSON(raw json.RawMessage, rootLoc string, redact bool) (json.RawMessage, []Finding, bool, error) {
 	if !s.enabled || len(bytes.TrimSpace(raw)) == 0 {
 		return raw, nil, false, nil
@@ -290,14 +329,45 @@ func (s *Scanner) walkJSON(v any, loc string, redact bool, findings *[]Finding, 
 		}
 		return val
 	case map[string]any:
-		for k, item := range val {
-			childLoc := k
-			if loc != "" {
-				childLoc = loc + "." + k
+		// Sort keys for deterministic traversal and key-redaction handling.
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+
+		var renamed map[string]string
+		for _, k := range keys {
+			item := val[k]
+			safeKeyLabel := k
+			// Check object keys for embedded secrets without leaking the secret into Location (MG-076).
+			redactedKey, keyFindings, keyChanged := s.ScanAndRedactString(k, loc+".<key>", redact)
+			if len(keyFindings) > 0 {
+				*findings = append(*findings, keyFindings...)
+				safeKeyLabel = "<redacted_key>"
+				if keyChanged && redact {
+					if renamed == nil {
+						renamed = make(map[string]string)
+					}
+					targetKey := redactedKey
+					for suffix := 2; ; suffix++ {
+						if _, exists := val[targetKey]; !exists || targetKey == k {
+							break
+						}
+						targetKey = fmt.Sprintf("%s_%d", redactedKey, suffix)
+					}
+					renamed[k] = targetKey
+					*changed = true
+				}
 			}
-			// Also detect sensitive JSON object key/value pairs like {"password": "<high-entropy>"}
+
+			childLoc := safeKeyLabel
+			if loc != "" {
+				childLoc = loc + "." + safeKeyLabel
+			}
+
+			// Detect sensitive JSON object key/value pairs like {"password": "<high-entropy>"}
 			if strVal, ok := item.(string); ok && isSensitiveFieldName(k) && !strings.HasPrefix(strVal, "[REDACTED:") {
-				// First check specific provider patterns; if none matched, apply entropy check on the value itself.
 				out, fs, ch := s.ScanAndRedactString(strVal, childLoc, redact)
 				if len(fs) > 0 {
 					*findings = append(*findings, fs...)
@@ -307,7 +377,7 @@ func (s *Scanner) walkJSON(v any, loc string, redact bool, findings *[]Finding, 
 					}
 					continue
 				}
-				if s.isHighEntropySecret(strVal, 12) {
+				if s.isHighEntropySecretInSensitiveField(strVal, 12) {
 					*findings = append(*findings, Finding{
 						Type:     "GENERIC_SECRET",
 						Severity: "high",
@@ -322,6 +392,10 @@ func (s *Scanner) walkJSON(v any, loc string, redact bool, findings *[]Finding, 
 				}
 			}
 			val[k] = s.walkJSON(item, childLoc, redact, findings, changed)
+		}
+		for oldK, newK := range renamed {
+			val[newK] = val[oldK]
+			delete(val, oldK)
 		}
 		return val
 	default:
@@ -344,21 +418,85 @@ func isSensitiveFieldName(key string) bool {
 	}
 }
 
+func isPlaceholderValue(val string) bool {
+	lower := strings.ToLower(strings.TrimSpace(val))
+	if lower == "" {
+		return true
+	}
+	if strings.HasPrefix(lower, "[redacted:") && strings.HasSuffix(lower, "]") {
+		return true
+	}
+	if _, ok := exactPlaceholders[lower]; ok {
+		return true
+	}
+	// Whole-token placeholder patterns (e.g. "xxx...", "000...", "<YOUR_API_KEY>", "${API_KEY}").
+	if strings.HasPrefix(lower, "<") && strings.HasSuffix(lower, ">") {
+		return true
+	}
+	if strings.HasPrefix(lower, "${") && strings.HasSuffix(lower, "}") {
+		return true
+	}
+	// Check if string is composed of <= 2 unique characters (e.g. "xxxxxxxxxxxx", "000000000000").
+	uniq := make(map[byte]struct{}, 4)
+	for i := 0; i < len(lower); i++ {
+		uniq[lower[i]] = struct{}{}
+		if len(uniq) > 2 {
+			break
+		}
+	}
+	if len(uniq) <= 2 {
+		return true
+	}
+	// Delimiter-separated placeholder words only when the whole value is composed of placeholder tokens
+	// (avoids MG-075 bypass where a real secret happens to contain "dummy" or "example" as a random substring).
+	tokens := strings.FieldsFunc(lower, func(r rune) bool {
+		return r == '_' || r == '-' || r == '.' || r == ' '
+	})
+	if len(tokens) > 0 && len(tokens) <= 4 {
+		allPlaceholder := true
+		for _, tok := range tokens {
+			switch tok {
+			case "your", "my", "test", "fake", "dummy", "sample", "example", "placeholder",
+				"changeme", "replace", "me", "insert", "here", "api", "key", "token", "secret", "password", "value", "redacted":
+			default:
+				allPlaceholder = false
+			}
+		}
+		if allPlaceholder {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Scanner) isHighEntropySecret(val string, minLen int) bool {
-	if len(val) < minLen {
+	if len(val) < minLen || isPlaceholderValue(val) {
 		return false
 	}
 	lower := strings.ToLower(val)
-	if strings.Contains(lower, "redacted") {
+	// Avoid flagging ordinary URLs, file paths, or multi-word prose as generic secrets.
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.Contains(val, " ") {
 		return false
 	}
-	for _, ph := range placeholderWords {
-		if strings.Contains(lower, ph) {
-			return false
-		}
+	// Exclude bare UUIDs and pure lowercase hex hashes in non-sensitive contexts (MG-075).
+	if uuidRe.MatchString(val) || hexHashRe.MatchString(val) {
+		return false
 	}
-	// Avoid flagging ordinary URLs or file paths as generic secrets.
+	return ShannonEntropy(val) >= s.entropyThreshold
+}
+
+func (s *Scanner) isHighEntropySecretInSensitiveField(val string, minLen int) bool {
+	if len(val) < minLen || isPlaceholderValue(val) {
+		return false
+	}
+	lower := strings.ToLower(val)
 	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.Contains(val, " ") {
+		return false
+	}
+	// In an explicitly named sensitive field (e.g. api_key, secret, password, token),
+	// still allow UUIDs (common non-secret correlation IDs) if field is "token"? No: keep UUID excluded
+	// only if it's a pure UUID without secret prefix, while ALLOWING hex secrets (like 64-hex API secrets) (MG-075).
+	if uuidRe.MatchString(val) {
 		return false
 	}
 	return ShannonEntropy(val) >= s.entropyThreshold

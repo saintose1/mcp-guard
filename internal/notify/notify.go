@@ -5,10 +5,13 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/saintose1/mcp-guard/internal/audit"
 	"github.com/saintose1/mcp-guard/internal/hitl"
 )
+
+const maxDebounceEntries = 512
 
 // Level classifies notification urgency.
 type Level string
@@ -41,6 +44,8 @@ type Dispatcher struct {
 	notifyRedacted bool
 	debounce       time.Duration
 	recent         map[string]time.Time
+	lastPrune      time.Time
+	deliveryErrors int64
 	nowFn          func() time.Time
 }
 
@@ -123,9 +128,16 @@ func (d *Dispatcher) HandleAuditEvent(ev audit.Event) (Notification, bool) {
 	return n, true
 }
 
+// DeliveryErrors returns the number of failed OS notification backend deliveries (MG-100).
+func (d *Dispatcher) DeliveryErrors() int64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.deliveryErrors
+}
+
 // HandlePendingApproval emits an OS notification for a paused HITL approval request.
 func (d *Dispatcher) HandlePendingApproval(req hitl.ApprovalRequest) (Notification, bool) {
-	n := FormatPendingApproval(req)
+	n := formatPendingApprovalAt(req, d.nowFn())
 	if !d.allowAndDispatch(n) {
 		return Notification{}, false
 	}
@@ -143,22 +155,52 @@ func (d *Dispatcher) allowAndDispatch(n Notification) bool {
 		d.mu.Unlock()
 		return false
 	}
-	d.recent[n.Key] = now
-	// Prune old debounce entries opportunistically.
-	if len(d.recent) > 128 {
-		for k, ts := range d.recent {
-			if now.Sub(ts) >= d.debounce*2 {
-				delete(d.recent, k)
-			}
-		}
-	}
 	backend := d.backend
 	d.mu.Unlock()
 
 	if backend != nil {
-		_ = backend.Send(n)
+		if err := backend.Send(n); err != nil {
+			// Do not record debounce timestamp on delivery failure so retries are not suppressed (MG-100).
+			d.mu.Lock()
+			d.deliveryErrors++
+			d.mu.Unlock()
+			return false
+		}
 	}
+
+	d.mu.Lock()
+	d.recent[n.Key] = now
+	// Periodically prune expired keys and strictly bound map size under high-cardinality ID floods (MG-100).
+	if len(d.recent) > maxDebounceEntries || (!d.lastPrune.IsZero() && now.Sub(d.lastPrune) >= d.debounce*2) {
+		d.pruneDebounceLocked(now)
+	} else if d.lastPrune.IsZero() {
+		d.lastPrune = now
+	}
+	d.mu.Unlock()
 	return true
+}
+
+func (d *Dispatcher) pruneDebounceLocked(now time.Time) {
+	d.lastPrune = now
+	for k, ts := range d.recent {
+		if now.Sub(ts) >= d.debounce {
+			delete(d.recent, k)
+		}
+	}
+	for len(d.recent) > maxDebounceEntries {
+		var oldestKey string
+		var oldestTS time.Time
+		for k, ts := range d.recent {
+			if oldestKey == "" || ts.Before(oldestTS) {
+				oldestKey = k
+				oldestTS = ts
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(d.recent, oldestKey)
+	}
 }
 
 // FormatAuditEvent converts a security-relevant audit event into a user-facing Notification.
@@ -233,6 +275,10 @@ func FormatAuditEvent(ev audit.Event, includeRedacted bool) (Notification, bool)
 
 // FormatPendingApproval builds a high-priority HITL review notification.
 func FormatPendingApproval(req hitl.ApprovalRequest) Notification {
+	return formatPendingApprovalAt(req, time.Now())
+}
+
+func formatPendingApprovalAt(req hitl.ApprovalRequest, now time.Time) Notification {
 	tool := req.Tool
 	if tool == "" {
 		tool = req.ResourceURI
@@ -240,11 +286,17 @@ func FormatPendingApproval(req hitl.ApprovalRequest) Notification {
 	if tool == "" {
 		tool = req.Method
 	}
-	timeout := req.TimeoutSeconds
-	if timeout <= 0 && !req.ExpiresAt.IsZero() {
-		timeout = int(time.Until(req.ExpiresAt).Seconds())
-	}
-	if timeout <= 0 {
+	// Prefer actual remaining duration computed from ExpiresAt over static TimeoutSeconds (MG-100).
+	var timeout int
+	if !req.ExpiresAt.IsZero() {
+		rem := int(req.ExpiresAt.Sub(now).Seconds())
+		if rem < 0 {
+			rem = 0
+		}
+		timeout = rem
+	} else if req.TimeoutSeconds > 0 {
+		timeout = req.TimeoutSeconds
+	} else {
 		timeout = 60
 	}
 	srv := req.Server
@@ -308,13 +360,31 @@ func extractSecretTypes(ev audit.Event) string {
 	return ""
 }
 
+// truncateMsg shortens notification text on whole UTF-8 rune boundaries so multi-byte
+// characters and emoji are never split mid-sequence (MG-097).
 func truncateMsg(s string, maxLen int) string {
 	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " "))
 	if maxLen <= 0 || len(s) <= maxLen {
 		return s
 	}
 	if maxLen <= 3 {
-		return s[:maxLen]
+		end := 0
+		for idx := range s {
+			if idx > maxLen {
+				break
+			}
+			end = idx
+		}
+		return s[:end]
 	}
-	return s[:maxLen-3] + "..."
+	limit := maxLen - 3
+	end := 0
+	for idx, r := range s {
+		next := idx + utf8.RuneLen(r)
+		if next > limit {
+			break
+		}
+		end = next
+	}
+	return s[:end] + "..."
 }

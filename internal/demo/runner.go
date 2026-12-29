@@ -14,8 +14,10 @@ import (
 	"time"
 
 	"github.com/saintose1/mcp-guard/internal/audit"
+	"github.com/saintose1/mcp-guard/internal/buildinfo"
 	"github.com/saintose1/mcp-guard/internal/config"
 	"github.com/saintose1/mcp-guard/internal/hub"
+	"github.com/saintose1/mcp-guard/internal/procutil"
 	"github.com/saintose1/mcp-guard/internal/protocol"
 	"github.com/saintose1/mcp-guard/internal/security/pinning"
 )
@@ -75,7 +77,7 @@ func Run(ctx context.Context, opts RunOptions) ([]ScenarioResult, error) {
 
 	// Start or attach to the Hub when --dashboard is enabled (or if Hub is already running).
 	var attach *hub.Attachment
-	if opts.Dashboard || hub.CheckHealth(cfg.Hub.ListenAddr) {
+	if opts.HubAddr != "off" && (opts.Dashboard || hub.CheckHealth(cfg.Hub.ListenAddr)) {
 		auditStore, _ := audit.NewStore(cfg.Audit.LogPath)
 		pinStore, _ := pinning.NewStore(pinsPath)
 		attach, _ = hub.ConnectOrStart(cfg, opts.Dashboard, auditStore, pinStore)
@@ -128,18 +130,35 @@ func Run(ctx context.Context, opts RunOptions) ([]ScenarioResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("demo stdout pipe: %w", err)
 	}
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
+	stderrBuf := procutil.NewBoundedBuffer(procutil.DefaultMaxStderrBytes)
+	cmd.Stderr = stderrBuf
 
-	if err := cmd.Start(); err != nil {
+	proc, err := procutil.StartProcessTree(cmd, true, nil)
+	if err != nil {
 		return nil, fmt.Errorf("launch mcp-guard wrap: %w", err)
 	}
+	defer func() {
+		_ = stdin.Close()
+		_ = proc.Close()
+	}()
+
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	go func() {
+		select {
+		case <-cmdCtx.Done():
+			_ = stdin.Close()
+			proc.Stop()
+		case <-stopWatch:
+		}
+	}()
 
 	reader := bufio.NewReaderSize(stdout, 64*1024)
 	nextID := 0
 	callRPC := func(method string, params any) (*protocol.Message, error) {
 		nextID++
 		idRaw := json.RawMessage(fmt.Sprintf("%d", nextID))
+		wantKey, _ := protocol.CanonicalIDKey(idRaw)
 		var pRaw json.RawMessage
 		if params != nil {
 			b, _ := json.Marshal(params)
@@ -158,9 +177,8 @@ func Run(ctx context.Context, opts RunOptions) ([]ScenarioResult, error) {
 		if _, err := stdin.Write(append(line, '\n')); err != nil {
 			return nil, err
 		}
-		wantID := fmt.Sprintf("%d", nextID)
 		for {
-			rawLine, err := reader.ReadBytes('\n')
+			rawLine, err := procutil.ReadLineLimited(reader, procutil.DefaultMaxFrameBytes)
 			if len(rawLine) > 0 {
 				trimmed := bytes.TrimSpace(rawLine)
 				if len(trimmed) > 0 {
@@ -169,8 +187,10 @@ func Run(ctx context.Context, opts RunOptions) ([]ScenarioResult, error) {
 						return nil, fmt.Errorf("stdout purity violation (non-JSON-RPC line): %q", string(trimmed))
 					}
 					for _, m := range pkt.Messages {
-						if m.IsResponse() && m.IDString() == wantID {
-							return m, nil
+						if m.IsResponse() {
+							if gotKey, ok := protocol.CanonicalIDKey(m.ID); ok && gotKey == wantKey {
+								return m, nil
+							}
 						}
 					}
 				}
@@ -181,21 +201,28 @@ func Run(ctx context.Context, opts RunOptions) ([]ScenarioResult, error) {
 		}
 	}
 
-	// MCP handshake: initialize + notifications/initialized.
-	if _, err := callRPC(protocol.MethodInitialize, map[string]any{
+	// MCP handshake: initialize + notifications/initialized (checking RPC error and write error).
+	initResp, err := callRPC(protocol.MethodInitialize, map[string]any{
 		"protocolVersion": "2025-03-26",
 		"capabilities":    map[string]any{},
-		"clientInfo":      map[string]any{"name": "mcp-guard-demo-client", "version": "0.1.0"},
-	}); err != nil {
-		_ = stdin.Close()
-		_ = cmd.Wait()
+		"clientInfo":      map[string]any{"name": "mcp-guard-demo-client", "version": buildinfo.Get()},
+	})
+	if err != nil {
 		return nil, fmt.Errorf("handshake initialize failed: %w", err)
 	}
-	initNotif, _ := protocol.EncodeMessageLine(&protocol.Message{
+	if initResp.Error != nil {
+		return nil, fmt.Errorf("handshake initialize returned RPC error %d: %s", initResp.Error.Code, initResp.Error.Message)
+	}
+	initNotif, err := protocol.EncodeMessageLine(&protocol.Message{
 		JSONRPC: protocol.JSONRPCVersion,
 		Method:  protocol.MethodInitialized,
 	})
-	_, _ = stdin.Write(append(initNotif, '\n'))
+	if err != nil {
+		return nil, err
+	}
+	if _, err := stdin.Write(append(initNotif, '\n')); err != nil {
+		return nil, fmt.Errorf("send notifications/initialized: %w", err)
+	}
 
 	var results []ScenarioResult
 
@@ -385,9 +412,9 @@ func Run(ctx context.Context, opts RunOptions) ([]ScenarioResult, error) {
 		Detail:  s5Detail,
 	})
 
-	// Gracefully close proxy session.
+	// Gracefully close proxy session (Wait is idempotent via proc.Close()).
 	_ = stdin.Close()
-	_ = cmd.Wait()
+	_ = proc.Wait()
 
 	// Print colored Red-Team report.
 	passedCount := 0

@@ -8,6 +8,10 @@
             "url": [
                 "https://github.com/saintose1/mcp-guard/releases/download/v0.4.0/mcp-guard-windows-amd64.exe#/mcp-guard.exe",
                 "https://github.com/saintose1/mcp-guard/releases/download/v0.4.0/mcp-guard-tray-windows-amd64.exe#/mcp-guard-tray.exe"
+            ],
+            "hash": [
+                "8d816a8ff07422cbe9352de9eec2be73cdfffc60e8e0a477c9294899eca8275b",
+                "7de2b583a0bafacb9b1163dcf467f56a38fa7634d0a0e9453c8195e2da2338fe"
             ]
         }
     },
