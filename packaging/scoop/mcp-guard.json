@@ -1,17 +1,17 @@
 {
-    "version": "0.4.0",
+    "version": "0.5.0",
     "description": "Local Zero-Trust firewall, SHA-256 tool pinning, bidirectional DLP scanner & live audit console for MCP servers",
     "homepage": "https://github.com/saintose1/mcp-guard",
     "license": "MIT",
     "architecture": {
         "64bit": {
             "url": [
-                "https://github.com/saintose1/mcp-guard/releases/download/v0.4.0/mcp-guard-windows-amd64.exe#/mcp-guard.exe",
-                "https://github.com/saintose1/mcp-guard/releases/download/v0.4.0/mcp-guard-tray-windows-amd64.exe#/mcp-guard-tray.exe"
+                "https://github.com/saintose1/mcp-guard/releases/download/v0.5.0/mcp-guard-windows-amd64.exe#/mcp-guard.exe",
+                "https://github.com/saintose1/mcp-guard/releases/download/v0.5.0/mcp-guard-tray-windows-amd64.exe#/mcp-guard-tray.exe"
             ],
             "hash": [
-                "8d816a8ff07422cbe9352de9eec2be73cdfffc60e8e0a477c9294899eca8275b",
-                "7de2b583a0bafacb9b1163dcf467f56a38fa7634d0a0e9453c8195e2da2338fe"
+                "3203ca8f7ef4319617a7b96a586be36de236cba17df16dc5bfad4611aebcfa39",
+                "eb7ce13761db6b6c749c41b01db4396bfc4f74b2a880deeb6732e288874c3144"
             ]
         }
     },
